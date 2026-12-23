@@ -23,7 +23,7 @@
 
   const ICON = {
     logo:
-      '<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="kg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd23f"/><stop offset="1" stop-color="#ff9f0a"/></linearGradient></defs><rect width="24" height="24" rx="6" fill="url(#kg)"/><g fill="#1b1b1b"><rect x="5" y="5.4" width="6.6" height="6.4" rx="1.4"/><rect x="12.9" y="5.4" width="6.1" height="4.9" rx="1.4"/><rect x="5" y="13.1" width="6.6" height="5.5" rx="1.4"/><rect x="12.9" y="11.6" width="6.1" height="7" rx="1.4"/></g></svg>',
+      '<svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="kg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd23f"/><stop offset="1" stop-color="#ff9f0a"/></linearGradient></defs><rect width="64" height="64" rx="14.5" fill="url(#kg)"/><g fill="#1b1b1b"><path d="M15 12h12a3 3 0 0 1 3 3v37l-9-5.6-9 5.6V15a3 3 0 0 1 3-3Z"/><rect x="33" y="12" width="19" height="16" rx="3"/><rect x="33" y="31" width="19" height="21" rx="3"/></g></svg>',
     save: F('M6.8 2.5h10.4c.94 0 1.7.76 1.7 1.7V20.4c0 .85-.98 1.33-1.65.8L12 17.2l-5.25 4c-.67.52-1.65.05-1.65-.8V4.2c0-.94.76-1.7 1.7-1.7Z'),
     check: S('m5 12.5 4.5 4.5L19 7.5', 3),
     chevron: S('m7 10 5 5 5-5', 2.4),
