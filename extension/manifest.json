@@ -1,0 +1,94 @@
+{
+  "manifest_version": 3,
+  "name": "Kept: save to your library",
+  "short_name": "Kept",
+  "version": "0.2.0",
+  "description": "Save images, videos, pages, screenshots and notes from any site into the Kept desktop library on Windows.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Save to Kept",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "contextMenus",
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "glyphs.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Open the Kept popup"
+    },
+    "capture-region": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Capture an area of the page"
+    },
+    "capture-full": {
+      "suggested_key": {
+        "default": "Alt+Shift+F"
+      },
+      "description": "Capture the full page"
+    },
+    "save-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Save this page (link and screenshot)"
+    },
+    "capture-visible": {
+      "description": "Capture the visible part of the page"
+    },
+    "save-bookmark": {
+      "description": "Save this page as a bookmark"
+    },
+    "batch-images": {
+      "description": "Pick images on this page to save"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "ui.css",
+        "fonts/*.ttf"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ]
+}

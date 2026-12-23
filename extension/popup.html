@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <span class="logo" data-icon="logo"></span>
+      <b class="brand">Kept</b>
+      <span id="status" class="status"><i></i><span id="status-text">Connecting…</span></span>
+      <button id="open-settings" class="icon-btn" title="Options" data-icon="settings"></button>
+    </header>
+
+    <main id="offline" hidden>
+      <div class="empty">
+        <span class="empty-ic" data-icon="logo"></span>
+        <b>Kept isn’t running</b>
+        <p>Open Kept from the Start menu, then try again. Turn on “Start with Windows” in Kept’s settings and it will always be ready in the tray.</p>
+        <button id="retry" class="primary small">Try again</button>
+      </div>
+    </main>
+
+    <main id="online" hidden>
+      <div id="preview" class="preview">
+        <div class="placeholder"><span id="fav-big" class="fav-big"></span></div>
+        <img id="shot" alt="" />
+        <span class="site"><span id="fav-small"></span><span id="host"></span></span>
+      </div>
+
+      <input id="title" class="title" spellcheck="false" placeholder="Name" />
+
+      <div id="mode" class="seg" role="tablist">
+        <button data-mode="page" class="on" title="The link with a screenshot of what’s on screen">Page</button>
+        <button data-mode="full" title="The link with a screenshot of the whole page">Full page</button>
+        <button data-mode="bookmark" title="Just the link">Link</button>
+      </div>
+
+      <div class="fields">
+        <div class="field">
+          <span class="k">Collection</span>
+          <button id="collection" class="select" type="button"></button>
+        </div>
+        <label class="field">
+          <span class="k">Tags</span>
+          <span id="tokens" class="tokens"><input id="tag-input" list="tag-list" spellcheck="false" placeholder="Add tags" /></span>
+          <datalist id="tag-list"></datalist>
+        </label>
+        <label class="field top">
+          <span class="k">For agents</span>
+          <textarea id="desc" rows="2" placeholder="What it is and why it’s worth keeping"></textarea>
+        </label>
+      </div>
+
+      <button id="save" class="primary"><span id="save-ic" class="save-ic"></span><span id="save-label">Save page</span><kbd id="save-kbd">Alt ⇧ S</kbd></button>
+      <div id="msg" class="msg" hidden></div>
+      <div class="secondary">
+        <button data-act="region"><span data-icon="area"></span>Capture area</button>
+        <button data-act="batch"><span data-icon="images"></span>Pick images</button>
+      </div>
+    </main>
+
+    <section id="sheet" class="sheet" aria-hidden="true">
+      <div class="sheet-head">
+        <button id="sheet-back" class="icon-btn" title="Back" data-icon="back"></button>
+        <b id="sheet-title"></b>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </section>
+
+    <script src="glyphs.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

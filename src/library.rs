@@ -1,0 +1,930 @@
+//! The library on disk: a folder holding `library.json`, `files/` (the originals) and
+//! `thumbs/` (generated previews). One `Store` is shared by the UI, the local API and the media
+//! worker; every change marks it dirty and a saver thread writes it atomically.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::model::*;
+
+pub const LIBRARY_FILE: &str = "library.json";
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Short, sortable, unique ids: base-36 milliseconds plus a counter and a little noise.
+pub fn new_id() -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut n = now_ms() as u64;
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    let c = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = (c.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64 ^ now_ms() as u64)
+        .rotate_left(17);
+    for _ in 0..4 {
+        out.push(DIGITS[(x % 36) as usize]);
+        x /= 36;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+pub fn kind_for_ext(ext: &str) -> Kind {
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "avif" | "jfif" => Kind::Image,
+        "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi" | "wmv" => Kind::Video,
+        _ => Kind::File,
+    }
+}
+
+pub fn ext_for_mime(mime: &str) -> &'static str {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match m.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "image/avif" => "avif",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "image/tiff" => "tiff",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "text/plain" => "txt",
+        "application/pdf" => "pdf",
+        _ => "",
+    }
+}
+
+/// Guess a file type from its first bytes.
+pub fn sniff_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG") {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(b"BM") {
+        "bmp"
+    } else if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        if &bytes[8..12] == b"avif" || &bytes[8..12] == b"avis" { "avif" } else { "mp4" }
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        "webm"
+    } else if bytes.starts_with(b"%PDF") {
+        "pdf"
+    } else {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+        if head.contains("<svg") { "svg" } else { "" }
+    }
+}
+
+pub fn clean_tag(t: &str) -> String {
+    t.trim().trim_start_matches('#').trim().to_lowercase()
+}
+
+pub fn clean_tags(tags: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags {
+        let t = clean_tag(t.as_ref());
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn sanitize_stem(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c })
+        .collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    s.chars().take(120).collect()
+}
+
+/// Options for anything added to the library.
+#[derive(Clone, Debug, Default)]
+pub struct AddOpts {
+    pub name: Option<String>,
+    pub description: String,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub folders: Vec<String>,
+    pub url: String,
+    pub source_url: String,
+    pub origin: String,
+    pub rating: u8,
+}
+
+/// A partial update to one item. `None` leaves a field alone.
+#[derive(Clone, Debug, Default)]
+pub struct Patch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub note: Option<String>,
+    pub content: Option<String>,
+    pub url: Option<String>,
+    pub rating: Option<u8>,
+    pub liked: Option<bool>,
+    pub tags: Option<Vec<String>>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+    pub folders: Option<Vec<String>>,
+    pub add_folders: Vec<String>,
+    pub remove_folders: Vec<String>,
+}
+
+pub struct Library {
+    pub root: PathBuf,
+    pub data: LibraryData,
+    index: HashMap<String, usize>,
+    /// Bumped on every change; the UI rebuilds its caches when it moves.
+    pub rev: u64,
+}
+
+impl Library {
+    pub fn open(root: &Path) -> std::io::Result<Library> {
+        std::fs::create_dir_all(root.join("files"))?;
+        std::fs::create_dir_all(root.join("thumbs"))?;
+        let path = root.join(LIBRARY_FILE);
+        let mut fresh = false;
+        let data = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<LibraryData>(&bytes).unwrap_or_else(|e| {
+                eprintln!("kept: library.json unreadable ({e}); keeping a backup and starting fresh");
+                let _ = std::fs::copy(&path, root.join("library.broken.json"));
+                fresh = true;
+                LibraryData::default()
+            }),
+            Err(_) => {
+                fresh = true;
+                LibraryData::default()
+            }
+        };
+        let mut lib = Library { root: root.to_path_buf(), data, index: HashMap::new(), rev: 1 };
+        if lib.data.name.is_empty() {
+            lib.data.name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().trim_end_matches(".library").to_string())
+                .unwrap_or_else(|| "My Library".into());
+        }
+        lib.data.version = 2;
+        if fresh {
+            lib.data.created = now_ms();
+            lib.seed();
+            lib.save()?;
+        }
+        lib.reindex();
+        Ok(lib)
+    }
+
+    fn seed(&mut self) {
+        let names = ["Websites", "UI & Interactions", "Motion & Launch", "Brand & Identity", "3D & Visual Art"];
+        for (i, n) in names.iter().enumerate() {
+            self.data.folders.push(Folder {
+                id: new_id(),
+                name: (*n).into(),
+                order: i as i64,
+                expanded: true,
+                ..Default::default()
+            });
+        }
+        self.data.smart_folders.push(SmartFolder {
+            id: new_id(),
+            name: "Top Rated".into(),
+            match_all: true,
+            rules: vec![Rule { field: RuleField::Rating, op: RuleOp::Gte, value: "4".into() }],
+        });
+        self.data.smart_folders.push(SmartFolder {
+            id: new_id(),
+            name: "AI & Agents".into(),
+            match_all: false,
+            rules: vec![
+                Rule { field: RuleField::Tags, op: RuleOp::Contains, value: "ai".into() },
+                Rule { field: RuleField::Tags, op: RuleOp::Contains, value: "agents".into() },
+            ],
+        });
+        self.data.smart_folders.push(SmartFolder {
+            id: new_id(),
+            name: "Dark Mode".into(),
+            match_all: true,
+            rules: vec![Rule { field: RuleField::Tags, op: RuleOp::Contains, value: "dark".into() }],
+        });
+        let now = now_ms();
+        self.data.items.push(Item {
+            id: new_id(),
+            kind: Kind::Note,
+            name: "Welcome to Kept".into(),
+            content: WELCOME.into(),
+            description: "How this library works, for people and for agents.".into(),
+            tags: vec!["kept".into()],
+            added: now,
+            modified: now,
+            origin: "seed".into(),
+            ..Default::default()
+        });
+    }
+
+    fn reindex(&mut self) {
+        self.index = self.data.items.iter().enumerate().map(|(i, it)| (it.id.clone(), i)).collect();
+    }
+
+    pub fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.data).map_err(std::io::Error::other)?;
+        write_atomic(&self.root.join(LIBRARY_FILE), &bytes)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Item> {
+        self.index.get(id).and_then(|&i| self.data.items.get(i))
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Item> {
+        let i = *self.index.get(id)?;
+        self.data.items.get_mut(i)
+    }
+
+    pub fn abs(&self, rel: &str) -> PathBuf {
+        // Stored paths use `/`; build them part by part so Windows gets clean `\` paths.
+        let mut p = self.root.clone();
+        p.extend(rel.split('/').filter(|s| !s.is_empty()));
+        p
+    }
+
+    pub fn file_path(&self, it: &Item) -> Option<PathBuf> {
+        it.file.as_deref().map(|f| self.abs(f))
+    }
+
+    pub fn thumb_path(&self, it: &Item) -> Option<PathBuf> {
+        it.thumb.as_deref().map(|f| self.abs(f))
+    }
+
+    /// The id of the item whose stored file is `path`, for drags that start in Kept itself.
+    pub fn item_for_path(&self, path: &Path) -> Option<String> {
+        let files = self.root.join("files");
+        let rel = path.strip_prefix(&files).ok()?;
+        let stem = rel.file_stem()?.to_string_lossy().to_string();
+        let id = stem.split('.').next().unwrap_or(&stem).to_string();
+        self.get(&id).map(|it| it.id.clone())
+    }
+
+    pub fn folder(&self, id: &str) -> Option<&Folder> {
+        self.data.folders.iter().find(|f| f.id == id)
+    }
+
+    /// Resolve folder names or ids, creating any named folder that doesn't exist yet.
+    pub fn resolve_folders(&mut self, names: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for n in names {
+            let n = n.trim();
+            if n.is_empty() {
+                continue;
+            }
+            let found = self
+                .data
+                .folders
+                .iter()
+                .find(|f| f.id == n)
+                .or_else(|| self.data.folders.iter().find(|f| f.name.eq_ignore_ascii_case(n)))
+                .map(|f| f.id.clone());
+            let id = match found {
+                Some(id) => id,
+                None => self.create_folder(n, None),
+            };
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn base_item(&self, kind: Kind, opts: &AddOpts) -> Item {
+        let now = now_ms();
+        Item {
+            id: new_id(),
+            kind,
+            name: opts.name.clone().unwrap_or_default(),
+            url: opts.url.clone(),
+            source_url: opts.source_url.clone(),
+            site: site_of(&opts.url),
+            description: opts.description.clone(),
+            note: opts.note.clone(),
+            tags: clean_tags(&opts.tags),
+            folders: Vec::new(),
+            rating: opts.rating.min(5),
+            added: now,
+            modified: now,
+            origin: if opts.origin.is_empty() { "import".into() } else { opts.origin.clone() },
+            ..Default::default()
+        }
+    }
+
+    fn push(&mut self, mut it: Item, folders: &[String]) -> String {
+        for f in folders {
+            self.add_to_folder(&mut it, f);
+        }
+        let id = it.id.clone();
+        self.index.insert(id.clone(), self.data.items.len());
+        self.data.items.push(it);
+        self.touch();
+        id
+    }
+
+    fn add_to_folder(&self, it: &mut Item, folder: &str) {
+        let Some(f) = self.folder(folder) else { return };
+        if !it.folders.iter().any(|x| x == folder) {
+            it.folders.push(folder.to_string());
+        }
+        for t in &f.auto_tags {
+            if !it.has_tag(t) {
+                it.tags.push(t.clone());
+            }
+        }
+    }
+
+    /// Copy a file from disk into the library.
+    pub fn add_file(&mut self, src: &Path, opts: &AddOpts) -> std::io::Result<String> {
+        let meta = std::fs::metadata(src)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let kind = kind_for_ext(&ext);
+        let mut it = self.base_item(kind, opts);
+        if it.name.is_empty() {
+            it.name = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+        }
+        let rel = format!("files/{}{}{}", it.id, if ext.is_empty() { "" } else { "." }, ext);
+        std::fs::copy(src, self.abs(&rel))?;
+        it.ext = ext;
+        it.size = meta.len();
+        it.file = Some(rel);
+        let folders = opts.folders.clone();
+        Ok(self.push(it, &folders))
+    }
+
+    /// Store raw bytes (from the extension, the clipboard or a download).
+    pub fn add_bytes(&mut self, bytes: &[u8], filename: Option<&str>, mime: Option<&str>, opts: &AddOpts) -> std::io::Result<String> {
+        let mut ext = sniff_ext(bytes).to_string();
+        if ext.is_empty() {
+            ext = mime.map(ext_for_mime).unwrap_or("").to_string();
+        }
+        if ext.is_empty() {
+            ext = filename
+                .and_then(|f| Path::new(f).extension())
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_else(|| "bin".into());
+        }
+        let kind = kind_for_ext(&ext);
+        let mut it = self.base_item(kind, opts);
+        if it.name.is_empty() {
+            it.name = filename
+                .map(|f| Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_stem(&s))
+                .unwrap_or_else(|| format!("{} {}", kind.label(), short_date(it.added)));
+        }
+        let rel = format!("files/{}.{}", it.id, ext);
+        write_atomic(&self.abs(&rel), bytes)?;
+        it.ext = ext;
+        it.size = bytes.len() as u64;
+        it.file = Some(rel);
+        let folders = opts.folders.clone();
+        Ok(self.push(it, &folders))
+    }
+
+    /// A bookmark. Metadata and its preview come later (`set_link_meta`, `set_thumb_bytes`).
+    pub fn add_link(&mut self, url: &str, opts: &AddOpts) -> String {
+        let mut o = opts.clone();
+        o.url = url.to_string();
+        let mut it = self.base_item(Kind::Link, &o);
+        if it.name.is_empty() {
+            it.name = it.site.clone();
+        }
+        let folders = opts.folders.clone();
+        self.push(it, &folders)
+    }
+
+    pub fn add_note(&mut self, text: &str, opts: &AddOpts) -> String {
+        let mut it = self.base_item(Kind::Note, opts);
+        it.content = text.to_string();
+        if it.name.is_empty() {
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Note");
+            it.name = first.trim_start_matches('#').trim().chars().take(80).collect();
+        }
+        let folders = opts.folders.clone();
+        self.push(it, &folders)
+    }
+
+    pub fn set_thumb_bytes(&mut self, id: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let ext = match sniff_ext(bytes) {
+            "" => "jpg",
+            e => e,
+        };
+        let rel = format!("thumbs/{id}.src.{ext}");
+        write_atomic(&self.abs(&rel), bytes)?;
+        if let Some(it) = self.get_mut(id) {
+            it.thumb = Some(rel);
+            it.thumb_failed = false;
+        }
+        self.touch();
+        Ok(())
+    }
+
+    pub fn update(&mut self, id: &str, p: &Patch) -> bool {
+        let add_folders: Vec<String> = p.add_folders.clone();
+        let folder_set = p.folders.clone();
+        let Some(i) = self.index.get(id).copied() else { return false };
+        let mut it = std::mem::take(&mut self.data.items[i]);
+        if let Some(v) = &p.name {
+            it.name = v.clone();
+        }
+        if let Some(v) = &p.description {
+            it.description = v.clone();
+        }
+        if let Some(v) = &p.note {
+            it.note = v.clone();
+        }
+        if let Some(v) = &p.content {
+            it.content = v.clone();
+        }
+        if let Some(v) = &p.url {
+            it.url = v.clone();
+            it.site = site_of(v);
+        }
+        if let Some(l) = p.liked {
+            it.liked = l;
+        }
+        if let Some(r) = p.rating {
+            it.rating = r.min(5);
+        }
+        if let Some(t) = &p.tags {
+            it.tags = clean_tags(t);
+        }
+        for t in clean_tags(&p.add_tags) {
+            if !it.has_tag(&t) {
+                it.tags.push(t);
+            }
+        }
+        if !p.remove_tags.is_empty() {
+            let rm = clean_tags(&p.remove_tags);
+            it.tags.retain(|t| !rm.contains(t));
+        }
+        if let Some(fs) = folder_set {
+            it.folders.clear();
+            for f in &fs {
+                self.add_to_folder(&mut it, f);
+            }
+        }
+        for f in &add_folders {
+            self.add_to_folder(&mut it, f);
+        }
+        if !p.remove_folders.is_empty() {
+            it.folders.retain(|f| !p.remove_folders.contains(f));
+        }
+        it.modified = now_ms();
+        self.data.items[i] = it;
+        self.touch();
+        true
+    }
+
+    pub fn trash(&mut self, ids: &[String]) {
+        let now = now_ms();
+        for id in ids {
+            if let Some(it) = self.get_mut(id) {
+                it.deleted = Some(now);
+            }
+        }
+        self.touch();
+    }
+
+    pub fn restore(&mut self, ids: &[String]) {
+        for id in ids {
+            if let Some(it) = self.get_mut(id) {
+                it.deleted = None;
+            }
+        }
+        self.touch();
+    }
+
+    pub fn delete_forever(&mut self, ids: &[String]) {
+        let mut paths = Vec::new();
+        for id in ids {
+            if let Some(it) = self.get(id) {
+                paths.extend(it.file.iter().chain(it.thumb.iter()).map(|p| self.abs(p)));
+                paths.push(self.root.join("thumbs").join(format!("{id}.jpg")));
+                paths.push(self.root.join("thumbs").join(format!("{id}.png")));
+            }
+        }
+        self.data.items.retain(|it| !ids.contains(&it.id));
+        self.reindex();
+        self.touch();
+        std::thread::spawn(move || {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        });
+    }
+
+    pub fn empty_trash(&mut self) -> usize {
+        let ids: Vec<String> = self.data.items.iter().filter(|i| !i.is_live()).map(|i| i.id.clone()).collect();
+        let n = ids.len();
+        self.delete_forever(&ids);
+        n
+    }
+
+    // Folders ---------------------------------------------------------------------------------
+
+    pub fn create_folder(&mut self, name: &str, parent: Option<&str>) -> String {
+        let id = new_id();
+        let order = self.data.folders.iter().map(|f| f.order).max().unwrap_or(0) + 1;
+        self.data.folders.push(Folder {
+            id: id.clone(),
+            name: name.trim().to_string(),
+            parent: parent.map(str::to_string),
+            order,
+            expanded: true,
+            ..Default::default()
+        });
+        if let Some(p) = parent
+            && let Some(f) = self.data.folders.iter_mut().find(|f| f.id == p)
+        {
+            f.expanded = true;
+        }
+        self.touch();
+        id
+    }
+
+    pub fn folder_mut(&mut self, id: &str) -> Option<&mut Folder> {
+        self.data.folders.iter_mut().find(|f| f.id == id)
+    }
+
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        let mut out = vec![id.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i].clone();
+            for f in &self.data.folders {
+                if f.parent.as_deref() == Some(cur.as_str()) && !out.contains(&f.id) {
+                    out.push(f.id.clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Delete a folder and its subfolders. Items stay in the library.
+    pub fn delete_folder(&mut self, id: &str) {
+        let gone = self.descendants(id);
+        self.data.folders.retain(|f| !gone.contains(&f.id));
+        for it in &mut self.data.items {
+            it.folders.retain(|f| !gone.contains(f));
+        }
+        self.touch();
+    }
+
+    pub fn move_folder(&mut self, id: &str, parent: Option<&str>) {
+        if let Some(p) = parent
+            && self.descendants(id).iter().any(|d| d == p)
+        {
+            return;
+        }
+        if let Some(f) = self.folder_mut(id) {
+            f.parent = parent.map(str::to_string);
+        }
+        self.touch();
+    }
+
+    // Tags ------------------------------------------------------------------------------------
+
+    pub fn tag_counts(&self) -> Vec<(String, usize)> {
+        let mut m: HashMap<&str, usize> = HashMap::new();
+        for it in self.data.items.iter().filter(|i| i.is_live()) {
+            for t in &it.tags {
+                *m.entry(t.as_str()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
+
+    pub fn rename_tag(&mut self, from: &str, to: &str) {
+        let to = clean_tag(to);
+        for it in &mut self.data.items {
+            if it.has_tag(from) {
+                it.tags.retain(|t| !t.eq_ignore_ascii_case(from));
+                if !to.is_empty() && !it.has_tag(&to) {
+                    it.tags.push(to.clone());
+                }
+            }
+        }
+        for f in &mut self.data.folders {
+            for t in &mut f.auto_tags {
+                if t.eq_ignore_ascii_case(from) {
+                    t.clone_from(&to);
+                }
+            }
+            f.auto_tags.retain(|t| !t.is_empty());
+        }
+        self.touch();
+    }
+
+    pub fn delete_tag(&mut self, tag: &str) {
+        self.rename_tag(tag, "");
+    }
+
+    // For agents ------------------------------------------------------------------------------
+
+    pub fn folder_path_name(&self, id: &str) -> String {
+        let mut parts = Vec::new();
+        let mut cur = self.folder(id);
+        let mut guard = 0;
+        while let Some(f) = cur {
+            parts.push(f.name.clone());
+            cur = f.parent.as_deref().and_then(|p| self.folder(p));
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    /// The JSON an agent sees: absolute paths, folder names, no internal fields.
+    pub fn public_item(&self, it: &Item) -> Value {
+        json!({
+            "id": it.id,
+            "type": it.kind,
+            "name": it.name,
+            "description": it.description,
+            "notes": it.note,
+            "content": if it.kind == Kind::Note { Value::String(it.content.clone()) } else { Value::Null },
+            "tags": it.tags,
+            "folders": it.folders.iter().map(|f| self.folder_path_name(f)).collect::<Vec<_>>(),
+            "rating": it.rating,
+            "liked": it.liked,
+            "url": it.url,
+            "sourceUrl": it.source_url,
+            "site": it.site,
+            "ext": it.ext,
+            "width": it.width,
+            "height": it.height,
+            "size": it.size,
+            "duration": it.duration,
+            "palette": it.palette.iter().map(|s| s.hex.clone()).collect::<Vec<_>>(),
+            "file": self.file_path(it).map(|p| p.to_string_lossy().to_string()),
+            "thumbnail": self.thumb_path(it).map(|p| p.to_string_lossy().to_string()),
+            "added": it.added,
+            "modified": it.modified,
+            "inTrash": it.deleted.is_some(),
+        })
+    }
+
+    /// Every folder in display order (depth first, siblings by `order`) with its depth.
+    pub fn folder_tree(&self) -> Vec<(&Folder, usize)> {
+        let mut out = Vec::with_capacity(self.data.folders.len());
+        let is_root = |f: &Folder| f.parent.as_ref().is_none_or(|p| self.folder(p).is_none());
+        let mut roots: Vec<&Folder> = self.data.folders.iter().filter(|f| is_root(f)).collect();
+        roots.sort_by_key(|f| f.order);
+        fn walk<'a>(lib: &'a Library, f: &'a Folder, depth: usize, out: &mut Vec<(&'a Folder, usize)>) {
+            out.push((f, depth));
+            if depth > 32 {
+                return;
+            }
+            let mut kids: Vec<&Folder> = lib.data.folders.iter().filter(|c| c.parent.as_deref() == Some(f.id.as_str())).collect();
+            kids.sort_by_key(|c| c.order);
+            for k in kids {
+                walk(lib, k, depth + 1, out);
+            }
+        }
+        for r in roots {
+            walk(self, r, 0, &mut out);
+        }
+        out
+    }
+
+    pub fn public_folders(&self) -> Value {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for it in self.data.items.iter().filter(|i| i.is_live()) {
+            for f in &it.folders {
+                *counts.entry(f.as_str()).or_default() += 1;
+            }
+        }
+        Value::Array(
+            self.folder_tree()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (f, depth))| {
+                    let color = if f.color.is_empty() { format!("#{:06x}", COLLECTION_COLORS[i % COLLECTION_COLORS.len()]) } else { f.color.clone() };
+                    json!({
+                        "depth": depth,
+                        "color": color,
+                        "icon": folder_glyph(f),
+                        "id": f.id,
+                        "name": f.name,
+                        "path": self.folder_path_name(&f.id),
+                        "parent": f.parent,
+                        "autoTags": f.auto_tags,
+                        "description": f.description,
+                        "count": counts.get(f.id.as_str()).copied().unwrap_or(0),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+pub fn site_of(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_string()
+}
+
+/// The glyphs a collection's colour tile can wear, by stored id, in the order picked from.
+pub const COLLECTION_GLYPHS: [&str; 13] = ["star", "arrow", "command", "up", "x", "bolt", "hash", "check", "plus", "heart", "bookmark", "flame", "circle"];
+
+/// A folder's glyph: its own, or one picked from its id.
+pub fn folder_glyph(f: &Folder) -> &str {
+    if COLLECTION_GLYPHS.contains(&f.icon.as_str()) {
+        return &f.icon;
+    }
+    let h = f.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    COLLECTION_GLYPHS[h as usize % COLLECTION_GLYPHS.len()]
+}
+
+/// The system colours collections cycle through.
+pub const COLLECTION_COLORS: [u32; 9] = [0xffd60a, 0x0a84ff, 0xbf5af2, 0xff9f0a, 0x40c8e0, 0x5e5ce6, 0xff453a, 0x30d158, 0xff375f];
+
+pub fn short_date(ms: i64) -> String {
+    let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn long_date(ms: i64) -> String {
+    let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
+    let secs = ms.div_euclid(1000).rem_euclid(86_400);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {d}, {y} {:02}:{:02} UTC", MONTHS[(m as usize).saturating_sub(1).min(11)], secs / 3600, (secs % 3600) / 60)
+}
+
+/// Days since 1970-01-01 to (year, month, day), from Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn human_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+// The shared store -----------------------------------------------------------------------------
+
+type Notify = Box<dyn Fn() + Send + Sync>;
+
+pub struct StoreInner {
+    lib: Mutex<Library>,
+    dirty: AtomicBool,
+    notify: Mutex<Option<Notify>>,
+    media: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+}
+
+#[derive(Clone)]
+pub struct Store(Arc<StoreInner>);
+
+impl Store {
+    pub fn new(lib: Library) -> Store {
+        Store(Arc::new(StoreInner {
+            lib: Mutex::new(lib),
+            dirty: AtomicBool::new(false),
+            notify: Mutex::new(None),
+            media: Mutex::new(None),
+        }))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Library> {
+        self.0.lib.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `f` on the library, then save soon and tell the UI.
+    pub fn edit<R>(&self, f: impl FnOnce(&mut Library) -> R) -> R {
+        let r = {
+            let mut lib = self.lock();
+            let r = f(&mut lib);
+            lib.touch();
+            r
+        };
+        self.changed();
+        r
+    }
+
+    pub fn changed(&self) {
+        self.0.dirty.store(true, Ordering::Release);
+        if let Some(n) = self.0.notify.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            n();
+        }
+    }
+
+    pub fn set_notify(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.0.notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    pub fn set_media_queue(&self, tx: std::sync::mpsc::Sender<String>) {
+        *self.0.media.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// Ask the media worker to (re)build an item's thumbnail, size and palette.
+    pub fn process(&self, id: &str) {
+        if let Some(tx) = self.0.media.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(id.to_string());
+        }
+    }
+
+    pub fn save_now(&self) {
+        if self.0.dirty.swap(false, Ordering::AcqRel) {
+            let bytes = {
+                let lib = self.lock();
+                serde_json::to_vec_pretty(&lib.data).map(|b| (b, lib.root.join(LIBRARY_FILE)))
+            };
+            match bytes {
+                Ok((b, path)) => {
+                    if let Err(e) = write_atomic(&path, &b) {
+                        eprintln!("kept: could not save library: {e}");
+                        self.0.dirty.store(true, Ordering::Release);
+                    }
+                }
+                Err(e) => eprintln!("kept: could not serialize library: {e}"),
+            }
+        }
+    }
+
+    /// Save every half second while there are changes.
+    pub fn start_saver(&self) {
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("kept-saver".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    me.save_now();
+                }
+            })
+            .ok();
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.lock().root.clone()
+    }
+}
+
+const WELCOME: &str = "# Welcome to Kept\n\nKept is your visual library: screenshots, websites, motion, references and notes.\n\n- **Drop** files or folders anywhere in the window, or **paste** (Ctrl+V) images, files and links.\n- Save from the browser with the **Kept extension**: hover an image and press Save, drag images to the dock, Alt+right-click, or capture an area, the visible page or the full page.\n- Organise with **folders** (an item can be in many), **tags**, **ratings** and **smart folders**.\n- Press **Space** for Quick Look, **Ctrl+F** to search and **F** for the filter bar.\n- Every item has a short **description for agents**. Agents reach your library through the local API (http://127.0.0.1:47821/api) or the MCP server (`kept.exe mcp`).\n";
