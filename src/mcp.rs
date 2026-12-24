@@ -88,7 +88,7 @@ fn tools() -> Value {
             "description": "Search the user's Kept visual-inspiration library (images, videos, websites, notes). Matches names, agent descriptions, notes, URLs and tags. Use '#tag' to require a tag and '-word' to exclude. Returns items with absolute file paths you can open.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Words to search for" },
-                "type": { "type": "string", "enum": ["image", "video", "link", "note", "file"] },
+                "type": { "type": "string", "enum": ["image", "video", "audio", "link", "note", "file"] },
                 "tag": { "type": "string", "description": "Comma-separated tags that must all be present" },
                 "folder": { "type": "string", "description": "Folder name or id (includes subfolders)" },
                 "smart_folder": { "type": "string" },
@@ -145,6 +145,23 @@ fn tools() -> Value {
             "description": "Create a folder, optionally inside another and with tags added to everything put in it.",
             "inputSchema": { "type": "object", "required": ["name"], "properties": {
                 "name": { "type": "string" }, "parent": { "type": "string" }, "auto_tags": str_arr } }
+        },
+        {
+            "name": "find_similar",
+            "description": "Find pictures in the library that look like the given item (near-identical crops, recolours, resized copies), nearest first.",
+            "inputSchema": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" }, "limit": { "type": "integer", "default": 20 } } }
+        },
+        {
+            "name": "list_duplicates",
+            "description": "List items whose file is in the library more than once (same bytes), copies next to each other.",
+            "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "default": 100 } } }
+        },
+        {
+            "name": "add_comment",
+            "description": "Pin a comment to an item's picture: to an area given in fractions of the picture (x, y, w, h from 0 to 1), to a point (w and h 0), or to the whole picture (no area). The user sees it in Quick Look.",
+            "inputSchema": { "type": "object", "required": ["id", "text"], "properties": {
+                "id": { "type": "string" }, "text": { "type": "string" },
+                "x": { "type": "number" }, "y": { "type": "number" }, "w": { "type": "number" }, "h": { "type": "number" } } }
         },
         {
             "name": "trash_item",
@@ -242,6 +259,15 @@ fn call_tool(be: &Backend, name: &str, a: &Value) -> Result<Vec<Value>, String> 
             .call("POST", "/api/folders", Some(json!({ "name": s("name"), "parent": a["parent"], "autoTags": a["auto_tags"] })))
             .map(text),
         "trash_item" => be.call("DELETE", &format!("/api/items/{}", enc(&s("id"))), None).map(text),
+        "find_similar" => be.call("GET", &format!("/api/items?similar={}&limit={}", enc(&s("id")), a["limit"].as_u64().unwrap_or(20)), None).map(text),
+        "list_duplicates" => be.call("GET", &format!("/api/items?duplicates=1&limit={}", a["limit"].as_u64().unwrap_or(100)), None).map(text),
+        "add_comment" => be
+            .call(
+                "POST",
+                &format!("/api/items/{}/comments", enc(&s("id"))),
+                Some(json!({ "text": s("text"), "x": a["x"], "y": a["y"], "w": a["w"], "h": a["h"] })),
+            )
+            .map(text),
         _ => Err(format!("unknown tool {name}")),
     }
 }

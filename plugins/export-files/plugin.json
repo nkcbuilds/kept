@@ -1,0 +1,8 @@
+{
+  "name": "Export files to a folder",
+  "description": "Copies the selected items' original files into a folder you pick, named after the items.",
+  "run": "powershell",
+  "args": ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "main.ps1"],
+  "for": "items",
+  "toast": true
+}

@@ -69,24 +69,36 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
     let Some(it) = lib.get(&q.id).cloned() else { return el() };
     let file = lib.file_path(&it);
     let thumb = lib.thumb_path(&it).filter(|p| !p.to_string_lossy().contains(".src."));
+    let preview = it.preview.as_deref().map(|p| lib.abs(p));
     drop(lib);
     let (ww, wh) = cx.window_size();
     let max_pt = (ww.max(wh) * 2.0).min(4096.0) as u32;
     let stage = match it.kind {
         Kind::Image => {
-            let path = if it.ext == "svg" { file.clone() } else { file.clone().or(thumb.clone()) };
+            let path = if it.ext == "svg" {
+                file.clone()
+            } else if let Some(p) = preview.clone() {
+                Some(p)
+            } else if crate::library::draws_natively(&it.ext) {
+                file.clone().or(thumb.clone())
+            } else {
+                thumb.clone()
+            };
             match path.and_then(|p| s.image(&p, if it.ext == "svg" || it.ext == "gif" { 0 } else { max_pt })) {
                 Some(img) => {
                     // Fit to the stage, but never blow a small image past its own size.
-                    let stage_w = (ww - 160.0).max(100.0);
+                    let panel = if q.comments { COMMENTS_W } else { 0.0 };
+                    let stage_w = (ww - 160.0 - panel).max(100.0);
                     let stage_h = (wh - th::TITLEBAR_H - 48.0).max(100.0);
-                    let e = el().key(format!("ql-img-{}", it.id)).radius(4.0).clip_rounded(4.0);
+                    let e = el().key(format!("ql-img-{}", it.id)).radius(4.0);
                     if it.width > 0 && it.height > 0 && it.ext != "svg" {
                         let (iw, ih) = (it.width as f32, it.height as f32);
                         let k = (stage_w / iw).min(stage_h / ih).min(1.0);
-                        e.size((iw * k).floor(), (ih * k).floor()).pixels_fit(img.pixels(), SurfaceFit::Stretch)
+                        let (dw, dh) = ((iw * k).floor(), (ih * k).floor());
+                        let e = e.size(dw, dh).child(el().w_full().h_full().radius(4.0).clip_rounded(4.0).pixels_fit(img.pixels(), SurfaceFit::Stretch));
+                        comment_layer(e, q, &it, dw, dh)
                     } else {
-                        e.w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fit)
+                        e.w_full().h_full().clip_rounded(4.0).pixels_fit(img.pixels(), SurfaceFit::Fit)
                     }
                 }
                 None => el(),
@@ -129,7 +141,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
             .scroll(ScrollSpec::default()),
         Kind::Link => {
             let url = it.url.clone();
-            let img = thumb.and_then(|p| s.image(&p, 0));
+            let img = thumb.clone().and_then(|p| s.image(&p, 0));
             col()
                 .key("ql-link")
                 .max_w(980.0)
@@ -149,15 +161,76 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                     let _ = tx.open_url(&url);
                 }))
         }
-        Kind::File => col()
-            .gap(14.0)
-            .items_center()
-            .child(icon(&ic::FILE, 56.0).color(th::muted()))
-            .child(text(it.name.clone()).font(th::TITLE).color(th::white()))
-            .child(button("ql-open-file", "Open with default app", true, |s: &mut State, tx: &mut Tx| actions::open_selected(s, tx))),
+        Kind::File => {
+            let pic = preview.clone().or(thumb.clone()).and_then(|p| s.image(&p, max_pt));
+            let stage_h = (wh - th::TITLEBAR_H - 150.0).max(120.0);
+            col()
+                .key("ql-file")
+                .w_full()
+                .h_full()
+                .gap(16.0)
+                .items_center()
+                .justify_center()
+                .child(match pic {
+                    Some(img) => el()
+                        .w_full()
+                        .h(stage_h)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                    None => col()
+                        .gap(14.0)
+                        .items_center()
+                        .child(icon(&ic::FILE, 56.0).color(th::muted()))
+                        .child(text(it.name.clone()).font(th::TITLE).color(th::white())),
+                })
+                .child(button("ql-open-file", "Open with default app", true, |s: &mut State, tx: &mut Tx| actions::open_selected(s, tx)))
+        }
+        Kind::Audio => {
+            let wave = thumb.clone().and_then(|p| s.image(&p, 0));
+            let playing = q.player.as_ref().is_some_and(|p| p.is_playing());
+            let pl = q.player.clone();
+            col()
+                .key("ql-audio")
+                .w(760.0_f32.min(ww - 160.0))
+                .gap(22.0)
+                .items_center()
+                .children(wave.map(|img| {
+                    el().w_full()
+                        .h(300.0)
+                        .radius(14.0)
+                        .clip_rounded(14.0)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                }))
+                .child(
+                    row()
+                        .gap(14.0)
+                        .items_center()
+                        .child(
+                            el().key("ql-audio-play")
+                                .size(52.0, 52.0)
+                                .radius(26.0)
+                                .center()
+                                .fill(th::accent())
+                                .cursor(Cursor::Pointer)
+                                .hover_brightness(1.1)
+                                .press_scale(0.94)
+                                .child(icon(if playing { &ic::PAUSE } else { &ic::PLAY }, 20.0).color(Color::srgb(0x161616)))
+                                .on_press(move |_: &mut State| {
+                                    if let Some(p) = &pl {
+                                        if p.is_playing() { p.pause() } else { p.play() }
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(clock(it.duration))
+                                .font(th::BODY_M.features("'tnum' 1"))
+                                .color(th::muted()),
+                        ),
+                )
+        }
     };
     let meta = [
         (it.width > 0).then(|| format!("{} × {}", it.width, it.height)),
+        (it.pages > 0).then(|| if it.pages == 1 { "1 page".to_string() } else { format!("{} pages", it.pages) }),
         (!it.ext.is_empty()).then(|| it.ext.to_uppercase()),
         (it.size > 0).then(|| crate::library::human_size(it.size)),
     ]
@@ -207,12 +280,135 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .child(text(it.name.clone()).font(th::BODY_M).color(th::white()).truncate().shrink())
                         .child(text(meta).font(th::SMALL).color(th::muted()))
                         .child(el().grow(1.0))
+                        .children((it.kind == Kind::Image).then(|| {
+                            let n = it.annotations.len();
+                            icon_btn("ql-comments", &ic::COMMENT, &if n > 0 { format!("Comments ({n}) · C") } else { "Comments (C)".to_string() }, q.comments, |s: &mut State, _| {
+                                if let Some(q) = s.quick.as_mut() {
+                                    q.comments = !q.comments;
+                                    q.draft = None;
+                                }
+                            })
+                        }))
                         .child(icon_btn("ql-close", &ic::CLOSE, "Close (Esc)", false, |s: &mut State, _| actions::close_quick(s))),
                 )
-                .child(col().key("ql-stage").w_full().grow(1.0).min_h(0.0).padding(24.0).px(80.0).center().child(stage)),
+                .child(
+                    row()
+                        .key("ql-body")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(24.0).px(80.0).center().child(stage))
+                        .children((q.comments && it.kind == Kind::Image).then(|| comments_panel(q, &it))),
+                ),
         )
         .child(nav("ql-prev", &ic::CHEVRON_LEFT, -1, Some(18.0)))
-        .child(nav("ql-next", &ic::CHEVRON_RIGHT, 1, None))
+        .child(nav("ql-next", &ic::CHEVRON_RIGHT, 1, if q.comments && it.kind == Kind::Image { Some(ww - COMMENTS_W - 62.0) } else { None }))
+}
+
+const COMMENTS_W: f32 = 320.0;
+
+/// Numbered markers for an image's comments, and (with the panel open) dragging to mark a new
+/// area.
+fn comment_layer(mut e: El, q: &super::QuickLook, it: &crate::model::Item, dw: f32, dh: f32) -> El {
+    if !q.comments && it.annotations.is_empty() {
+        return e;
+    }
+    let marker = |n: usize, a: [f32; 4], draft: bool| {
+        let (x, y, w, h) = (a[0] * dw, a[1] * dh, a[2] * dw, a[3] * dh);
+        let mut m = el().absolute(x, y).inert();
+        if w > 2.0 && h > 2.0 {
+            m = m.size(w, h).radius(6.0).border(2.0, th::accent()).fill(th::accent().alpha(if draft { 0.16 } else { 0.08 }));
+            if draft {
+                m = m.border_dash(6.0, 4.0);
+            }
+        }
+        let dot = el()
+            .size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(th::accent())
+            .shadow(2.0, 6.0, Color::srgba(0x0000008c))
+            .child(text(if draft { "+".to_string() } else { n.to_string() }).font(rune::TextStyle::new(11.0, 700.0)).color(Color::srgb(0x161616)));
+        m.child(dot.absolute(-11.0, -11.0))
+    };
+    if q.comments || !it.annotations.is_empty() {
+        for (i, a) in it.annotations.iter().enumerate() {
+            e = e.child(marker(i + 1, [a.x, a.y, a.w, a.h], false));
+        }
+    }
+    if let Some(d) = q.draft {
+        e = e.child(marker(0, d, true));
+    }
+    if q.comments {
+        e = e.cursor(Cursor::Crosshair).on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            let Some(q) = s.quick.as_mut() else { return };
+            let (fx, fy) = ((d.x / dw).clamp(0.0, 1.0), (d.y / dh).clamp(0.0, 1.0));
+            let (sx, sy) = ((d.start_x / dw).clamp(0.0, 1.0), (d.start_y / dh).clamp(0.0, 1.0));
+            let r = [sx.min(fx), sy.min(fy), (fx - sx).abs(), (fy - sy).abs()];
+            // A click marks a point; a drag marks an area.
+            let r = if r[2] < 0.01 && r[3] < 0.01 { [sx, sy, 0.0, 0.0] } else { r };
+            q.draft = Some(r);
+            if matches!(d.phase, rune::Phase::Up) {
+                tx.focus("ql-comment-field", true);
+            }
+        });
+    }
+    e
+}
+
+fn comments_panel(q: &super::QuickLook, it: &crate::model::Item) -> El {
+    let mut list = col().key("ql-comment-list").w_full().gap(8.0);
+    if it.annotations.is_empty() {
+        list = list.child(text("Click the picture to pin a comment to a spot, or drag to mark an area.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap());
+    }
+    for (i, a) in it.annotations.iter().enumerate() {
+        let aid = a.id.clone();
+        list = list.child(
+            row()
+                .key(format!("ql-c-{}", a.id))
+                .w_full()
+                .gap(10.0)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(Color::srgba(0xffffff0d))
+                .items_start()
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(11.0)
+                        .center()
+                        .fill(th::accent())
+                        .child(text((i + 1).to_string()).font(rune::TextStyle::new(11.0, 700.0)).color(Color::srgb(0x161616))),
+                )
+                .child(text(a.text.clone()).font(th::BODY.lh(19.0)).color(th::white()).wrap().grow(1.0).shrink().selectable(true))
+                .child(super::widgets::mini_btn(&format!("ql-c-del-{}", a.id), &ic::CLOSE, "Delete comment", move |s: &mut State, _| {
+                    actions::delete_comment(s, &aid);
+                })),
+        );
+    }
+    let hint = if q.draft.is_some() { "Write a comment for the marked spot" } else { "Write a comment" };
+    col()
+        .key("ql-comments-panel")
+        .w(COMMENTS_W)
+        .h_full()
+        .padding(18.0)
+        .gap(14.0)
+        .fill(Color::srgb(0x1b1b1b))
+        .border(1.0, Color::srgba(0xffffff0d))
+        .child(text("Comments").font(th::TITLE).color(th::white()))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
+        .child(
+            field("ql-comment-field", &q.note, hint, |s: &mut State| match s.quick.as_mut() {
+                Some(q) => &mut q.note,
+                None => unreachable_edit(),
+            })
+            .on_submit(|s: &mut State, tx: &mut Tx| actions::add_comment(s, tx)),
+        )
+        .child(text("Enter adds it · Esc clears the mark").font(th::TINY).color(th::faint()))
+}
+
+fn clock(d: f64) -> String {
+    let t = d.max(0.0).round() as u64;
+    format!("{}:{:02}", t / 60, t % 60)
 }
 
 // Dialogs --------------------------------------------------------------------------------------
@@ -283,6 +479,25 @@ fn modal(s: &State, m: &Modal) -> El {
                 .child(labeled("Description for agents", area("link-desc", desc, "What it is and why it's worth keeping", 70.0, lens!(AddLink, desc)))),
             ok_cancel("Save link"),
         ),
+        Modal::BatchRename { pattern } => {
+            let n = s.selection.len();
+            let names: Vec<String> = {
+                let lib = s.store.lock();
+                s.selection.iter().take(3).enumerate().map(|(i, id)| actions::rename_pattern(&pattern.text, &lib.get(id).map(|it| it.name.clone()).unwrap_or_default(), i + 1, n)).collect()
+            };
+            dialog(
+                "dlg-rename",
+                &format!("Rename {n} items"),
+                480.0,
+                col()
+                    .w_full()
+                    .gap(14.0)
+                    .child(labeled("New name", field("rename-pattern", pattern, "{name}", lens!(BatchRename, pattern)).on_submit(|s: &mut State, tx: &mut Tx| actions::submit_modal(s, tx))))
+                    .child(text("{name} the current name  ·  {n} a number  ·  {date} today").font(th::SMALL).color(th::muted()))
+                    .child(labeled("Preview", col().gap(4.0).children(names.into_iter().map(|n| text(n).font(th::BODY).color(th::text()).truncate())))),
+                ok_cancel("Rename"),
+            )
+        }
         Modal::NewNote { name, body } => dialog(
             "dlg-note",
             "New note",
@@ -551,7 +766,7 @@ fn switch_row(key: &str, title: &str, sub: &str, on: bool, enabled: bool, f: imp
 }
 
 fn settings_dialog(s: &State, tab: u8) -> El {
-    let tabs = ["General", "Browser extension", "Agents & API"];
+    let tabs = ["General", "Capture", "Plugins", "Extension", "Agents", "About"];
     let mut tabbar = row().key("set-tabs").gap(2.0).px(3.0).h(36.0).radius(10.0).items_center().fill(th::field());
     for (i, t) in tabs.iter().enumerate() {
         let on = tab as usize == i;
@@ -616,6 +831,17 @@ fn settings_dialog(s: &State, tab: u8) -> El {
             }
             let login = s.login.unwrap_or(false);
             c = c
+                .child(switch_row(
+                    "set-dupes",
+                    "Skip files that are already in the library",
+                    "Adding the same file again files the item you have in the new collection, with the new tags, instead of making a copy.",
+                    s.settings.skip_duplicates,
+                    true,
+                    |s: &mut State, _| {
+                        s.settings.skip_duplicates = !s.settings.skip_duplicates;
+                        s.save_settings();
+                    },
+                ))
                 .child(section_label("Background"))
                 .child(switch_row(
                     "set-tray",
@@ -657,7 +883,10 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                     .wrap(),
             )
         }
-        1 => {
+        1 => capture_tab(s),
+        2 => plugins_tab(s),
+        5 => about_tab(s),
+        3 => {
             let dir = extension_dir();
             let d2 = dir.clone();
             col()
@@ -696,20 +925,218 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .child(code_block("mcp-cc", format!("claude mcp add kept -- \"{exe}\" mcp")))
                 .child(section_label("Claude Desktop, Cursor and other MCP clients"))
                 .child(code_block("mcp-json", mcp_json))
-                .child(text("Tools: search_library, get_item (with image), list_folders, list_tags, list_smart_folders, save_link, save_image, save_note, update_item, create_folder, trash_item.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                .child(text("Tools: search_library, get_item (with image), list_folders, list_tags, list_smart_folders, save_link, save_image, save_note, update_item, add_comment, find_similar, list_duplicates, create_folder, trash_item.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
                 .child(section_label("Local HTTP API"))
                 .child(code_block("api-url", format!("http://127.0.0.1:{}/api", if port > 0 { port } else { crate::server::DEFAULT_PORT })))
-                .child(text("GET /items?q=&type=&tag=&folder=&rating=&color=  ·  GET /items/:id  ·  GET /items/:id/thumbnail  ·  PATCH /items/:id  ·  POST /save  ·  POST /import  ·  GET /folders, /tags, /smart-folders. Only local tools and browser extensions are allowed; web pages are refused.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                .child(text("GET /items?q=&type=&tag=&folder=&rating=&color=  ·  GET /items/:id  ·  GET /items/:id/thumbnail  ·  PATCH /items/:id  ·  POST /save  ·  POST /import  ·  POST /items/:id/comments  ·  GET /items?similar=:id, ?duplicates=1  ·  GET /folders, /tags, /smart-folders. Only local tools and browser extensions are allowed; web pages are refused.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
         }
     };
     dialog(
         "dlg-settings",
         "Settings",
         620.0,
-        col().w_full().gap(16.0).child(tabbar).child(body),
+        col().w_full().min_h(430.0).gap(16.0).child(tabbar).child(body),
         button("dlg-done", "Done", true, |s: &mut State, _| s.modal = None),
     )
 }
+
+fn capture_tab(s: &State) -> El {
+    let on = s.settings.global_shortcuts;
+    let keys = [
+        (actions::SHORTCUT_AREA, "Capture an area of the screen"),
+        (actions::SHORTCUT_SCREEN, "Capture the whole screen"),
+        (actions::SHORTCUT_CLIPBOARD, "Save what's on the clipboard"),
+        (actions::SHORTCUT_SHOW, "Show Kept"),
+    ];
+    let mut list = col().w_full().gap(6.0);
+    for (k, what) in keys {
+        list = list.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(
+                    el().w(120.0)
+                        .child(text(k.split('+').map(|p| { let mut c = p.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default() }).collect::<Vec<_>>().join("+")).font(th::SMALL_M).color(if on { th::text() } else { th::faint() })),
+                )
+                .child(text(what).font(th::SMALL).color(th::muted())),
+        );
+    }
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(text("Capture what's on screen straight into Kept, from any app, even while Kept sits in the tray. Captures go to the collection you have open.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+        .child(switch_row(
+            "set-shortcuts",
+            "System-wide shortcuts",
+            "Kept listens for these keys in every app. Turn them off if another app uses them.",
+            on,
+            true,
+            |s: &mut State, _| {
+                s.settings.global_shortcuts = !s.settings.global_shortcuts;
+                s.save_settings();
+                if let Some(h) = s.handle.clone() {
+                    if s.settings.global_shortcuts { actions::register_shortcuts(s, &h) } else { actions::unregister_shortcuts(s, &h) }
+                }
+            },
+        ))
+        .child(list)
+        .child(
+            row()
+                .gap(8.0)
+                .child(button("cap-area", "Capture an area", true, |s: &mut State, tx: &mut Tx| {
+                    s.modal = None;
+                    actions::capture_area(s, tx)
+                }))
+                .child(button("cap-screen", "Capture the screen", false, |s: &mut State, tx: &mut Tx| {
+                    s.modal = None;
+                    actions::capture_screen(s, tx)
+                })),
+        )
+        .child(text("Area capture uses Windows' own snipping overlay; what you snip is saved as soon as you let go.").font(th::SMALL.lh(18.0)).color(th::faint()).wrap())
+}
+
+fn plugins_tab(s: &State) -> El {
+    let dir = crate::plugins::user_dir();
+    let mut list = col().w_full().gap(8.0);
+    if s.plugins.is_empty() {
+        list = list.child(text("No plugins yet.").font(th::SMALL).color(th::muted()));
+    }
+    for p in &s.plugins {
+        let pdir = p.dir.clone();
+        list = list.child(
+            row()
+                .key(format!("plugin-{}", p.id))
+                .w_full()
+                .gap(12.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(th::field())
+                .items_start()
+                .child(el().size(30.0, 30.0).radius(8.0).center().fill(th::accent().alpha(0.16)).child(icon(&ic::PLUGIN, 16.0).color(th::accent())))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(3.0)
+                        .child(text(p.name.clone()).font(th::BODY_M).color(th::text()))
+                        .child(text(p.description.clone()).font(th::SMALL.lh(17.0)).color(th::muted()).wrap())
+                        .child(text(if p.scope == crate::plugins::Scope::Items { "Right-click items › Plugins" } else { "Runs on the library" }).font(th::TINY).color(th::faint())),
+                )
+                .child(super::widgets::mini_btn(&format!("plugin-open-{}", p.id), &ic::EXTERNAL, "Open its folder", move |_: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_path(&pdir);
+                })),
+        );
+    }
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(text("Plugins are small programs that act on what you select: export, convert, lay out, send elsewhere. Each is a folder with a plugin.json; it gets the selected items on stdin and can change the library through the local API.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+        .child(list)
+        .child(
+            row()
+                .gap(8.0)
+                .child(button("plugins-open", "Open plugins folder", false, move |_: &mut State, tx: &mut Tx| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = tx.open_path(&dir);
+                }))
+                .child(button("plugins-reload", "Reload", false, |s: &mut State, tx: &mut Tx| {
+                    s.plugins = crate::plugins::list();
+                    let n = s.plugins.len();
+                    s.toast(if n == 1 { "1 plugin".to_string() } else { format!("{n} plugins") }, tx);
+                })),
+        )
+}
+
+fn about_tab(s: &State) -> El {
+    use super::UpdateState as U;
+    let installed_here = crate::install::is_installed_copy();
+    let status = match &s.update {
+        U::Idle => "".to_string(),
+        U::Checking => "Checking…".into(),
+        U::UpToDate => "Kept is up to date.".into(),
+        U::Available(r) => format!("Kept {} is available.", r.version),
+        U::Installing => "Downloading and installing…".into(),
+        U::Ready(v) => format!("Kept {v} is installed. Restart Kept to use it."),
+        U::Failed(e) => format!("Couldn't update: {e}"),
+    };
+    let action = match &s.update {
+        U::Available(_) => Some(button("upd-install", "Install update", true, |s: &mut State, _| actions::install_update(s))),
+        U::Ready(_) => Some(button("upd-restart", "Restart Kept", true, |_: &mut State, tx: &mut Tx| {
+            crate::install::relaunch();
+            tx.quit();
+        })),
+        U::Checking | U::Installing => None,
+        _ => Some(button("upd-check", "Check for updates", false, |s: &mut State, _| actions::check_updates(s, true))),
+    };
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .gap(14.0)
+                .items_center()
+                .child(el().size(52.0, 52.0).child(icon(&KEPT_MARK, 52.0)))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("Kept").font(th::HEAD).color(th::text()))
+                        .child(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(th::SMALL).color(th::muted())),
+                ),
+        )
+        .child(section_label("Updates"))
+        .child(row().gap(10.0).items_center().children(action).child(text(status).font(th::SMALL).color(th::muted()).wrap().shrink()))
+        .children(match &s.update {
+            U::Available(r) if !r.notes.trim().is_empty() => Some(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(text(r.notes.trim().chars().take(600).collect::<String>()).font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                    .children((!r.url.is_empty()).then(|| {
+                        let url = r.url.clone();
+                        text("Read the release notes on GitHub").font(th::SMALL).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(&url);
+                        })
+                    })),
+            ),
+            _ => None,
+        })
+        .child(switch_row("set-updates", "Check for updates automatically", "Once a day Kept asks GitHub whether there's a new release. Nothing is installed without you.", s.settings.check_updates, true, |s: &mut State, _| {
+            s.settings.check_updates = !s.settings.check_updates;
+            s.save_settings();
+        }))
+        .child(section_label("Install"))
+        .child(
+            text(if installed_here {
+                format!("Kept is installed for this Windows account in {}. Remove it from Settings › Apps like any app; your libraries stay.", crate::install::install_dir().display())
+            } else {
+                "This copy of Kept runs from where you unzipped it. Install it to add Kept to the Start menu and Settings › Apps.".to_string()
+            })
+            .font(th::SMALL.lh(18.0))
+            .color(th::muted())
+            .wrap(),
+        )
+        .children((!installed_here).then(|| {
+            row().child(button("install", "Install Kept", true, |s: &mut State, tx: &mut Tx| {
+                let r = crate::install::install();
+                match r {
+                    Ok(exe) => {
+                        s.toast("Installed. Starting the installed Kept…", tx);
+                        let _ = exe;
+                        crate::install::relaunch_installed();
+                        tx.quit();
+                    }
+                    Err(e) => s.toast(format!("Couldn't install: {e}"), tx),
+                }
+            }))
+        }))
+}
+
+static KEPT_MARK: rune::Icon = rune::Icon {
+    name: "kept-mark",
+    view: 64.0,
+    body: r##"<defs><linearGradient id="km" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd23f"/><stop offset="1" stop-color="#ff9f0a"/></linearGradient></defs><rect width="64" height="64" rx="14.5" fill="url(#km)"/><g fill="#1b1b1b"><path d="M15 12h12a3 3 0 0 1 3 3v37l-9-5.6-9 5.6V15a3 3 0 0 1 3-3Z"/><rect x="33" y="12" width="19" height="16" rx="3"/><rect x="33" y="31" width="19" height="21" rx="3"/></g>"##,
+};
 
 fn toasts(s: &State) -> El {
     let mut c = col().key("toasts").gap(8.0).items_center();
@@ -737,5 +1164,6 @@ fn _kind_icon(k: Kind) -> &'static rune::Icon {
         Kind::Link => &ic::LINK,
         Kind::Note => &ic::NOTE,
         Kind::File => &ic::FILE,
+        Kind::Audio => &ic::AUDIO,
     }
 }

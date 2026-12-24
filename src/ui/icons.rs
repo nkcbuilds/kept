@@ -61,7 +61,17 @@ solid!(NOTE, "note", r#"<path fill-rule="evenodd" d="M6.8 2.3h6.3c.62 0 1.2.25 1
 solid!(FILE, "file", r#"<path d="M6.8 2.3h6.3c.62 0 1.2.25 1.63.68l4.3 4.3c.43.43.67 1.01.67 1.62V19a2.7 2.7 0 0 1-2.7 2.7H6.8A2.7 2.7 0 0 1 4.1 19V5a2.7 2.7 0 0 1 2.7-2.7Z"/>"#);
 solid!(IMAGE, "image", r#"<path fill-rule="evenodd" d="M5.8 3h12.4A2.8 2.8 0 0 1 21 5.8v12.4a2.8 2.8 0 0 1-2.8 2.8H5.8A2.8 2.8 0 0 1 3 18.2V5.8A2.8 2.8 0 0 1 5.8 3Zm3 3.6a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm9.9 11.9-4.6-6.1a.9.9 0 0 0-1.42-.02l-3.35 4.2-1.6-1.75a.9.9 0 0 0-1.33.01L5.3 18.5Z"/>"#);
 solid!(FILM, "film", r#"<path fill-rule="evenodd" d="M5.8 3h12.4A2.8 2.8 0 0 1 21 5.8v12.4a2.8 2.8 0 0 1-2.8 2.8H5.8A2.8 2.8 0 0 1 3 18.2V5.8A2.8 2.8 0 0 1 5.8 3Zm4 5.4v7.2c0 .6.65.97 1.17.67l5.9-3.6a.78.78 0 0 0 0-1.34l-5.9-3.6a.78.78 0 0 0-1.17.67Z"/>"#);
+solid!(PAUSE, "pause", r#"<rect x="6" y="4.5" width="4.4" height="15" rx="1.4"/><rect x="13.6" y="4.5" width="4.4" height="15" rx="1.4"/>"#);
 solid!(PLAY, "play", r#"<path d="M7.2 4.6v14.8c0 1 1.08 1.6 1.93 1.08l11.9-7.4a1.27 1.27 0 0 0 0-2.16l-11.9-7.4A1.27 1.27 0 0 0 7.2 4.6Z"/>"#);
+
+solid!(AUDIO, "audio", r#"<path d="M11 4.6a1 1 0 0 1 2 0v14.8a1 1 0 0 1-2 0Z"/><path d="M6.6 8.2a1 1 0 0 1 2 0v7.6a1 1 0 0 1-2 0Z" fill-opacity=".8"/><path d="M15.4 7a1 1 0 0 1 2 0v10a1 1 0 0 1-2 0Z" fill-opacity=".8"/><path d="M2.2 10.6a1 1 0 0 1 2 0v2.8a1 1 0 0 1-2 0Z" fill-opacity=".6"/><path d="M19.8 9.8a1 1 0 0 1 2 0v4.4a1 1 0 0 1-2 0Z" fill-opacity=".6"/>"#);
+solid!(MASONRY, "masonry", r#"<rect x="3" y="3" width="8.2" height="10" rx="2.2"/><rect x="12.8" y="3" width="8.2" height="6" rx="2.2"/><rect x="3" y="14.6" width="8.2" height="6.4" rx="2.2" fill-opacity=".6"/><rect x="12.8" y="10.6" width="8.2" height="10.4" rx="2.2" fill-opacity=".6"/>"#);
+solid!(LIST, "list", r#"<rect x="3" y="4" width="4.6" height="4.2" rx="1.4"/><rect x="9.4" y="5" width="11.6" height="2.2" rx="1.1"/><rect x="3" y="9.9" width="4.6" height="4.2" rx="1.4" fill-opacity=".8"/><rect x="9.4" y="10.9" width="11.6" height="2.2" rx="1.1" fill-opacity=".8"/><rect x="3" y="15.8" width="4.6" height="4.2" rx="1.4" fill-opacity=".6"/><rect x="9.4" y="16.8" width="11.6" height="2.2" rx="1.1" fill-opacity=".6"/>"#);
+solid!(DUPLICATE, "duplicate", r#"<rect x="8" y="8" width="13.5" height="13.5" rx="3"/><rect x="2.5" y="2.5" width="13.5" height="13.5" rx="3" fill-opacity=".5"/>"#);
+solid!(SIMILAR, "similar", r#"<circle cx="9" cy="12" r="6.6" fill-opacity=".55"/><circle cx="15" cy="12" r="6.6"/>"#);
+solid!(COMMENT, "comment", r#"<path d="M6.2 3.5h11.6a3.7 3.7 0 0 1 3.7 3.7v7.1a3.7 3.7 0 0 1-3.7 3.7h-4.6l-4.3 3.3c-.66.5-1.6.03-1.6-.8v-2.5h-1.1a3.7 3.7 0 0 1-3.7-3.7V7.2a3.7 3.7 0 0 1 3.7-3.7Z"/>"#);
+
+solid!(PLUGIN, "plugin", r#"<path d="M9 2.5a2.2 2.2 0 0 1 2.2 2.2v.8h3.3A2.5 2.5 0 0 1 17 8v3.3h.8a2.2 2.2 0 1 1 0 4.4H17V19a2.5 2.5 0 0 1-2.5 2.5h-3.3v-1a2.2 2.2 0 1 0-4.4 0v1H5.5A2.5 2.5 0 0 1 3 19v-3.3h1a2.2 2.2 0 1 0 0-4.4H3V8a2.5 2.5 0 0 1 2.5-2.5h1.3v-.8A2.2 2.2 0 0 1 9 2.5Z"/>"#);
 
 // Rating.
 line!(STAR, "star", "1.9", r#"<path d="m12 3.6 2.55 5.17 5.7.83-4.12 4.02.97 5.68L12 16.6l-5.1 2.7.97-5.68L3.75 9.6l5.7-.83Z"/>"#);

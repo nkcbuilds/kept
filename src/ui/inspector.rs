@@ -94,6 +94,7 @@ fn empty(s: &State) -> El {
                 Kind::Link => "Links",
                 Kind::Note => "Notes",
                 Kind::File => "Files",
+                Kind::Audio => "Audio",
             };
             kinds = kinds.child(line_stat(label, n.to_string()));
         }
@@ -128,6 +129,7 @@ fn kind_glyph(k: Kind) -> &'static rune::Icon {
         Kind::Image => &ic::IMAGE,
         Kind::Note => &ic::NOTE,
         Kind::File => &ic::FILE,
+        Kind::Audio => &ic::AUDIO,
     }
 }
 

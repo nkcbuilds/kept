@@ -1,6 +1,6 @@
 [package]
 name = "kept"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Kept: a native visual-inspiration library for Windows, built on Rune."
 publish = false
@@ -11,11 +11,37 @@ path = "src/main.rs"
 
 [dependencies]
 # Rune, the GPU UI framework, pinned to a revision of its dev branch.
-rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", features = ["native-file-dialog", "audio-decode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 ureq = { version = "2", features = ["json"] }
+psd = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+ab_glyph = "0.2"
+ttf-parser = "0.25"
+windows-registry = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[features]
+# Rune's agent tooling (`--snap`, `--scene`) in a release build, for screenshots and checks.
+snap = ["rune/tooling"]
 
 [build-dependencies]
 embed-resource = "3"

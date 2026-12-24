@@ -23,6 +23,8 @@ pub fn view_title(s: &State) -> String {
         View::Folder(id) => lib.folder(id).map(|f| f.name.clone()).unwrap_or_else(|| "Collection".into()),
         View::Smart(id) => lib.data.smart_folders.iter().find(|f| &f.id == id).map(|f| f.name.clone()).unwrap_or_default(),
         View::Tag(t) => format!("#{t}"),
+        View::Duplicates => "Duplicates".into(),
+        View::Similar(id) => lib.get(id).map(|it| format!("Similar to \u{201c}{}\u{201d}", it.name)).unwrap_or_else(|| "Similar".into()),
     }
 }
 
@@ -78,8 +80,16 @@ pub fn toolbar(s: &State, cx: &mut Cx<State>, list: &[String]) -> El {
             s.layout = Layout::Justified;
             s.save_settings();
         }))
+        .child(segment("lay-masonry", "Masonry", s.layout == Layout::Masonry, |s: &mut State, _| {
+            s.layout = Layout::Masonry;
+            s.save_settings();
+        }))
         .child(segment("lay-grid", "Tiles", s.layout == Layout::Grid, |s: &mut State, _| {
             s.layout = Layout::Grid;
+            s.save_settings();
+        }))
+        .child(segment("lay-list", "List", s.layout == Layout::List, |s: &mut State, _| {
+            s.layout = Layout::List;
             s.save_settings();
         }));
     }
@@ -216,7 +226,12 @@ pub fn float_controls(s: &State) -> El {
         }))
         .child(float_btn(
             "fl-layout",
-            if s.layout == Layout::Grid { &ic::GRID } else { &ic::JUSTIFIED },
+            match s.layout {
+                Layout::Grid => &ic::GRID,
+                Layout::Masonry => &ic::MASONRY,
+                Layout::List => &ic::LIST,
+                Layout::Justified => &ic::JUSTIFIED,
+            },
             "View options",
             false,
             |s: &mut State, tx: &mut Tx| view_menu(s, tx),
@@ -283,7 +298,9 @@ pub fn zoom_popover(s: &State) -> El {
 fn view_menu(s: &mut State, tx: &mut Tx) {
     let menu = PopupMenu::new()
         .item(PopupItem::new("justified", "Grid").checked(s.layout == Layout::Justified))
+        .item(PopupItem::new("masonry", "Masonry").checked(s.layout == Layout::Masonry))
         .item(PopupItem::new("grid", "Tiles").checked(s.layout == Layout::Grid))
+        .item(PopupItem::new("list", "List").checked(s.layout == Layout::List))
         .separator()
         .item(PopupItem::new("names", "Show names").checked(s.settings.show_names))
         .separator()
@@ -294,6 +311,8 @@ fn view_menu(s: &mut State, tx: &mut Tx) {
         match pick {
             Some("justified") => s.layout = Layout::Justified,
             Some("grid") => s.layout = Layout::Grid,
+            Some("masonry") => s.layout = Layout::Masonry,
+            Some("list") => s.layout = Layout::List,
             Some("names") => s.settings.show_names = !s.settings.show_names,
             Some("small") => s.thumb = 90.0,
             Some("medium") => s.thumb = 140.0,

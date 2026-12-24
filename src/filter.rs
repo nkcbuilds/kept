@@ -20,7 +20,14 @@ pub enum View {
     Folder(String),
     Smart(String),
     Tag(String),
+    /// Items whose file is in the library more than once, grouped.
+    Duplicates,
+    /// Pictures that look like this item, nearest first.
+    Similar(String),
 }
+
+/// Most bits two difference hashes may differ in and still count as similar.
+pub const SIMILAR_BITS: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
@@ -192,6 +199,8 @@ pub fn in_view(lib: &Library, it: &Item, view: &View, folder_set: &[String]) -> 
         View::Recent => now_ms() - it.added < 7 * 86_400_000,
         View::Folder(_) => it.folders.iter().any(|f| folder_set.contains(f)),
         View::Tag(t) => it.has_tag(t),
+        // Worked out for the whole list in `query`.
+        View::Duplicates | View::Similar(_) => true,
         View::Smart(id) => lib
             .data
             .smart_folders
@@ -234,27 +243,47 @@ pub fn matches_rule(lib: &Library, it: &Item, r: &Rule) -> bool {
     if r.field == RuleField::Color {
         return color_match(it, &v, 60.0);
     }
-    let texts: Vec<String> = match r.field {
-        RuleField::Name => vec![it.name.to_lowercase()],
-        RuleField::Tags => it.tags.clone(),
-        RuleField::Kind => vec![it.kind.label().to_lowercase()],
-        RuleField::Ext => vec![it.ext.to_lowercase()],
-        RuleField::Url => vec![it.url.to_lowercase(), it.source_url.to_lowercase()],
-        RuleField::Note => vec![it.note.to_lowercase()],
-        RuleField::Description => vec![it.description.to_lowercase()],
-        RuleField::Folder => it.folders.iter().map(|f| lib.folder_path_name(f).to_lowercase()).collect(),
-        _ => vec![],
-    };
-    let empty = texts.iter().all(|t| t.is_empty());
-    match r.op {
-        RuleOp::Empty => empty,
-        RuleOp::NotEmpty => !empty,
-        RuleOp::Contains => texts.iter().any(|t| t.contains(&v)),
-        RuleOp::NotContains => !texts.iter().any(|t| t.contains(&v)),
-        RuleOp::Is => texts.contains(&v),
-        RuleOp::IsNot => !texts.contains(&v),
+    // Compare without allocating per item: this runs for every item on every count.
+    match r.field {
+        RuleField::Name => test_texts(r.op, &v, std::iter::once(it.name.as_str())),
+        RuleField::Tags => test_texts(r.op, &v, it.tags.iter().map(|t| t.as_str())),
+        RuleField::Kind => test_texts(r.op, &v, std::iter::once(it.kind.label())),
+        RuleField::Ext => test_texts(r.op, &v, std::iter::once(it.ext.as_str())),
+        RuleField::Url => test_texts(r.op, &v, [it.url.as_str(), it.source_url.as_str()].into_iter()),
+        RuleField::Note => test_texts(r.op, &v, std::iter::once(it.note.as_str())),
+        RuleField::Description => test_texts(r.op, &v, std::iter::once(it.description.as_str())),
+        RuleField::Folder => {
+            let names: Vec<String> = it.folders.iter().map(|f| lib.folder_path_name(f)).collect();
+            test_texts(r.op, &v, names.iter().map(|t| t.as_str()))
+        }
+        _ => test_texts(r.op, &v, std::iter::empty()),
+    }
+}
+
+fn test_texts<'a>(op: RuleOp, v: &str, mut texts: impl Iterator<Item = &'a str>) -> bool {
+    let eq = |t: &str| t.len() == v.len() && t.to_lowercase() == v;
+    match op {
+        RuleOp::Empty => texts.all(|t| t.is_empty()),
+        RuleOp::NotEmpty => !texts.all(|t| t.is_empty()),
+        RuleOp::Contains => texts.any(|t| ci_contains(t, v)),
+        RuleOp::NotContains => !texts.any(|t| ci_contains(t, v)),
+        RuleOp::Is => texts.any(eq),
+        RuleOp::IsNot => !texts.any(eq),
         _ => true,
     }
+}
+
+/// Whether `hay` contains `needle_lower` (already lowercase), ignoring case, without
+/// allocating when `hay` is ASCII.
+pub fn ci_contains(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle_lower.as_bytes());
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
 }
 
 pub fn color_match(it: &Item, hex: &str, tolerance: f32) -> bool {
@@ -267,18 +296,15 @@ pub fn text_match(it: &Item, query: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    let hay = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        it.name, it.description, it.note, it.url, it.site, it.ext, it.content, it.tags.join(" ")
-    )
-    .to_lowercase();
+    let fields = [it.name.as_str(), it.description.as_str(), it.note.as_str(), it.url.as_str(), it.site.as_str(), it.ext.as_str(), it.content.as_str()];
+    let has = |w: &str| fields.iter().any(|f| ci_contains(f, w)) || it.tags.iter().any(|t| ci_contains(t, w));
     q.to_lowercase().split_whitespace().all(|w| {
         if let Some(tag) = w.strip_prefix('#') {
             it.tags.iter().any(|t| t.starts_with(tag))
         } else if let Some(neg) = w.strip_prefix('-').filter(|n| !n.is_empty()) {
-            !hay.contains(neg)
+            !has(neg)
         } else {
-            hay.contains(w)
+            has(w)
         }
     })
 }
@@ -342,18 +368,49 @@ pub fn query(lib: &Library, view: &View, f: &Filters, sort: Sort) -> Vec<usize> 
     let mut out: Vec<usize> = (0..items.len())
         .filter(|&i| in_view(lib, &items[i], view, &folder_set) && matches_filters(&items[i], f))
         .collect();
-    sort_indices(items, &mut out, sort);
+    match view {
+        View::Duplicates => {
+            let groups = duplicate_groups(items);
+            out.retain(|&i| groups.get(items[i].hash.as_str()).is_some_and(|n| *n > 1));
+            // Copies side by side, oldest first in each group.
+            sort_indices(items, &mut out, sort);
+            let first: HashMap<&str, usize> = out.iter().enumerate().rev().map(|(pos, &i)| (items[i].hash.as_str(), pos)).collect();
+            out.sort_by_key(|&i| (first.get(items[i].hash.as_str()).copied().unwrap_or(0), items[i].added));
+        }
+        View::Similar(id) => {
+            let Some(me) = lib.get(id) else { return Vec::new() };
+            let mine = me.dhash.clone();
+            let mut scored: Vec<(u32, usize)> = out
+                .into_iter()
+                .filter_map(|i| crate::media::dhash_distance(&mine, &items[i].dhash).filter(|d| *d <= SIMILAR_BITS).map(|d| (d, i)))
+                .collect();
+            scored.sort_by_key(|&(d, i)| (d, std::cmp::Reverse(items[i].added)));
+            out = scored.into_iter().map(|(_, i)| i).collect();
+        }
+        _ => sort_indices(items, &mut out, sort),
+    }
     out
+}
+
+/// How many live items share each content hash.
+pub fn duplicate_groups(items: &[Item]) -> HashMap<&str, usize> {
+    let mut m: HashMap<&str, usize> = HashMap::new();
+    for it in items.iter().filter(|i| i.is_live() && !i.hash.is_empty()) {
+        *m.entry(it.hash.as_str()).or_default() += 1;
+    }
+    m
 }
 
 pub fn sort_indices(items: &[Item], v: &mut [usize], sort: Sort) {
     use std::cmp::Ordering;
+    // Lowercase each name once rather than twice per comparison.
+    let lower: Vec<String> = if sort.key == SortKey::Name { items.iter().map(|i| i.name.to_lowercase()).collect() } else { Vec::new() };
     v.sort_by(|&a, &b| {
         let (x, y) = (&items[a], &items[b]);
         let o = match sort.key {
             SortKey::Added => x.added.cmp(&y.added),
             SortKey::Modified => x.modified.cmp(&y.modified),
-            SortKey::Name => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
+            SortKey::Name => lower[a].cmp(&lower[b]),
             SortKey::Rating => x.rating.cmp(&y.rating),
             SortKey::Size => x.size.cmp(&y.size),
             SortKey::Dimensions => (x.width as u64 * x.height as u64).cmp(&(y.width as u64 * y.height as u64)),
@@ -374,8 +431,9 @@ pub struct Counts {
     pub trash: usize,
     pub liked: usize,
     pub size: u64,
-    pub kinds: [usize; 5],
+    pub kinds: [usize; 6],
     pub tags: usize,
+    pub duplicates: usize,
     pub folders: HashMap<String, usize>,
     pub smart: HashMap<String, usize>,
 }
@@ -384,6 +442,8 @@ pub fn counts(lib: &Library) -> Counts {
     let mut c = Counts::default();
     let now = now_ms();
     let mut tags = std::collections::HashSet::new();
+    let mut folders: HashMap<&str, usize> = HashMap::new();
+    let mut smart = vec![0usize; lib.data.smart_folders.len()];
     for it in &lib.data.items {
         if !it.is_live() {
             c.trash += 1;
@@ -410,13 +470,44 @@ pub fn counts(lib: &Library) -> Counts {
             tags.insert(t.as_str());
         }
         for f in &it.folders {
-            *c.folders.entry(f.clone()).or_default() += 1;
+            *folders.entry(f.as_str()).or_default() += 1;
+        }
+        for (n, sf) in smart.iter_mut().zip(&lib.data.smart_folders) {
+            if matches_smart(lib, it, sf) {
+                *n += 1;
+            }
         }
     }
+    c.folders = folders.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     c.tags = tags.len();
-    for s in &lib.data.smart_folders {
-        let n = lib.data.items.iter().filter(|it| it.is_live() && matches_smart(lib, it, s)).count();
-        c.smart.insert(s.id.clone(), n);
+    c.duplicates = duplicate_groups(&lib.data.items).values().filter(|n| **n > 1).sum();
+    for (sf, n) in lib.data.smart_folders.iter().zip(smart) {
+        c.smart.insert(sf.id.clone(), n);
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_contains() {
+        assert!(ci_contains("Glass Hero Type", "hero"));
+        assert!(ci_contains("CAFÉ menu", "café"));
+        assert!(!ci_contains("Glass", "hero"));
+        assert!(ci_contains("anything", ""));
+        assert!(!ci_contains("ab", "abc"));
+    }
+
+    #[test]
+    fn search_words() {
+        let it = Item { name: "Landing Hero".into(), tags: vec!["dark".into(), "neon".into()], description: "Big type".into(), ..Default::default() };
+        assert!(text_match(&it, "hero type"));
+        assert!(text_match(&it, "#ne"));
+        assert!(text_match(&it, "neon"));
+        assert!(!text_match(&it, "hero -type"));
+        assert!(!text_match(&it, "#light"));
+        assert!(text_match(&it, "  "));
+    }
 }

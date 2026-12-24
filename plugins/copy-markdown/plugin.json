@@ -1,0 +1,8 @@
+{
+  "name": "Copy as Markdown",
+  "description": "Copies the selection as Markdown: images as ![name](path), links as [name](url), with each item's description.",
+  "run": "powershell",
+  "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "main.ps1"],
+  "for": "items",
+  "toast": true
+}

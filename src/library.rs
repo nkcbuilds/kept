@@ -45,10 +45,18 @@ pub fn new_id() -> String {
 
 pub fn kind_for_ext(ext: &str) -> Kind {
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "avif" | "jfif" => Kind::Image,
-        "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi" | "wmv" => Kind::Video,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "avif" | "jfif" | "psd" | "psb" | "heic"
+        | "heif" | "jxr" | "wdp" => Kind::Image,
+        e if crate::media::RAW_EXTS.contains(&e) => Kind::Image,
+        "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi" | "wmv" | "mpg" | "mpeg" | "3gp" | "ts" | "mts" | "m2ts" | "flv" => Kind::Video,
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "aif" | "aiff" | "wma" => Kind::Audio,
         _ => Kind::File,
     }
+}
+
+/// Formats Rune decodes itself, so Quick Look can show the original file.
+pub fn draws_natively(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "avif")
 }
 
 pub fn ext_for_mime(mime: &str) -> &'static str {
@@ -66,6 +74,12 @@ pub fn ext_for_mime(mime: &str) -> &'static str {
         "video/mp4" => "mp4",
         "video/webm" => "webm",
         "video/quicktime" => "mov",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "image/vnd.adobe.photoshop" => "psd",
         "text/plain" => "txt",
         "application/pdf" => "pdf",
         _ => "",
@@ -90,6 +104,16 @@ pub fn sniff_ext(bytes: &[u8]) -> &'static str {
         "webm"
     } else if bytes.starts_with(b"%PDF") {
         "pdf"
+    } else if bytes.starts_with(b"8BPS") {
+        "psd"
+    } else if bytes.starts_with(b"ID3") || (bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0 && bytes[1] & 0x06 != 0) {
+        "mp3"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "wav"
+    } else if bytes.starts_with(b"fLaC") {
+        "flac"
+    } else if bytes.starts_with(b"OggS") {
+        "ogg"
     } else {
         let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
         if head.contains("<svg") { "svg" } else { "" }
@@ -132,6 +156,8 @@ pub struct AddOpts {
     pub source_url: String,
     pub origin: String,
     pub rating: u8,
+    /// Add a file even when the library already holds the same bytes.
+    pub allow_duplicate: bool,
 }
 
 /// A partial update to one item. `None` leaves a field alone.
@@ -158,6 +184,10 @@ pub struct Library {
     index: HashMap<String, usize>,
     /// Bumped on every change; the UI rebuilds its caches when it moves.
     pub rev: u64,
+    /// Content hash -> item id, for spotting a file that is already in the library.
+    hashes: HashMap<String, String>,
+    /// How many adds found the same file already in the library (and reused it).
+    pub dup_hits: u64,
 }
 
 impl Library {
@@ -178,7 +208,7 @@ impl Library {
                 LibraryData::default()
             }
         };
-        let mut lib = Library { root: root.to_path_buf(), data, index: HashMap::new(), rev: 1 };
+        let mut lib = Library { root: root.to_path_buf(), data, index: HashMap::new(), rev: 1, hashes: HashMap::new(), dup_hits: 0 };
         if lib.data.name.is_empty() {
             lib.data.name = root
                 .file_name()
@@ -244,6 +274,41 @@ impl Library {
 
     fn reindex(&mut self) {
         self.index = self.data.items.iter().enumerate().map(|(i, it)| (it.id.clone(), i)).collect();
+        self.hashes = self.data.items.iter().filter(|it| !it.hash.is_empty()).map(|it| (it.hash.clone(), it.id.clone())).collect();
+    }
+
+    /// Record an item's content hash (worked out after it was added).
+    pub fn note_hash(&mut self, id: &str, hash: &str) {
+        if let Some(it) = self.get_mut(id) {
+            it.hash = hash.to_string();
+            self.hashes.entry(hash.to_string()).or_insert_with(|| id.to_string());
+        }
+    }
+
+    /// The item that already holds these bytes, if any (in the trash too).
+    pub fn find_by_hash(&self, hash: &str) -> Option<String> {
+        let id = self.hashes.get(hash)?;
+        self.get(id).filter(|it| it.hash == hash).map(|it| it.id.clone())
+    }
+
+    /// The same file was added again: file the existing item where the new one was headed,
+    /// with its tags, and bring it back from the trash.
+    fn reuse(&mut self, id: &str, opts: &AddOpts) -> String {
+        let p = Patch { add_tags: opts.tags.clone(), add_folders: opts.folders.clone(), ..Default::default() };
+        self.update(id, &p);
+        if let Some(it) = self.get_mut(id) {
+            it.deleted = None;
+            if it.description.is_empty() && !opts.description.is_empty() {
+                it.description = opts.description.clone();
+            }
+            if it.url.is_empty() && !opts.url.is_empty() {
+                it.url = opts.url.clone();
+                it.site = site_of(&opts.url);
+            }
+        }
+        self.dup_hits += 1;
+        self.touch();
+        id.to_string()
     }
 
     pub fn touch(&mut self) {
@@ -251,7 +316,7 @@ impl Library {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(&self.data).map_err(std::io::Error::other)?;
+        let bytes = serde_json::to_vec(&self.data).map_err(std::io::Error::other)?;
         write_atomic(&self.root.join(LIBRARY_FILE), &bytes)
     }
 
@@ -344,6 +409,9 @@ impl Library {
             self.add_to_folder(&mut it, f);
         }
         let id = it.id.clone();
+        if !it.hash.is_empty() {
+            self.hashes.entry(it.hash.clone()).or_insert_with(|| id.clone());
+        }
         self.index.insert(id.clone(), self.data.items.len());
         self.data.items.push(it);
         self.touch();
@@ -369,8 +437,16 @@ impl Library {
             return Err(std::io::Error::other("not a file"));
         }
         let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let hash = crate::media::file_hash(src).unwrap_or_default();
+        if !opts.allow_duplicate
+            && !hash.is_empty()
+            && let Some(id) = self.find_by_hash(&hash)
+        {
+            return Ok(self.reuse(&id, opts));
+        }
         let kind = kind_for_ext(&ext);
         let mut it = self.base_item(kind, opts);
+        it.hash = hash;
         if it.name.is_empty() {
             it.name = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
         }
@@ -395,8 +471,15 @@ impl Library {
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_else(|| "bin".into());
         }
+        let hash = crate::media::bytes_hash(bytes);
+        if !opts.allow_duplicate
+            && let Some(id) = self.find_by_hash(&hash)
+        {
+            return Ok(self.reuse(&id, opts));
+        }
         let kind = kind_for_ext(&ext);
         let mut it = self.base_item(kind, opts);
+        it.hash = hash;
         if it.name.is_empty() {
             it.name = filename
                 .map(|f| Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
@@ -531,12 +614,13 @@ impl Library {
         let mut paths = Vec::new();
         for id in ids {
             if let Some(it) = self.get(id) {
-                paths.extend(it.file.iter().chain(it.thumb.iter()).map(|p| self.abs(p)));
+                paths.extend(it.file.iter().chain(it.thumb.iter()).chain(it.preview.iter()).map(|p| self.abs(p)));
                 paths.push(self.root.join("thumbs").join(format!("{id}.jpg")));
                 paths.push(self.root.join("thumbs").join(format!("{id}.png")));
             }
         }
-        self.data.items.retain(|it| !ids.contains(&it.id));
+        let gone: std::collections::HashSet<&String> = ids.iter().collect();
+        self.data.items.retain(|it| !gone.contains(&it.id));
         self.reindex();
         self.touch();
         std::thread::spawn(move || {
@@ -694,9 +778,12 @@ impl Library {
             "height": it.height,
             "size": it.size,
             "duration": it.duration,
+            "pages": it.pages,
+            "comments": it.annotations.iter().map(|a| json!({"id": a.id, "text": a.text, "x": a.x, "y": a.y, "w": a.w, "h": a.h, "added": a.added})).collect::<Vec<_>>(),
             "palette": it.palette.iter().map(|s| s.hex.clone()).collect::<Vec<_>>(),
             "file": self.file_path(it).map(|p| p.to_string_lossy().to_string()),
             "thumbnail": self.thumb_path(it).map(|p| p.to_string_lossy().to_string()),
+            "preview": it.preview.as_deref().map(|p| self.abs(p).to_string_lossy().to_string()),
             "added": it.added,
             "modified": it.modified,
             "inTrash": it.deleted.is_some(),
@@ -892,11 +979,8 @@ impl Store {
 
     pub fn save_now(&self) {
         if self.0.dirty.swap(false, Ordering::AcqRel) {
-            let bytes = {
-                let lib = self.lock();
-                serde_json::to_vec_pretty(&lib.data).map(|b| (b, lib.root.join(LIBRARY_FILE)))
-            };
-            match bytes {
+            let t = std::time::Instant::now();
+            match self.serialize() {
                 Ok((b, path)) => {
                     if let Err(e) = write_atomic(&path, &b) {
                         eprintln!("kept: could not save library: {e}");
@@ -905,7 +989,46 @@ impl Store {
                 }
                 Err(e) => eprintln!("kept: could not serialize library: {e}"),
             }
+            if std::env::var_os("KEPT_TIMING").is_some() {
+                eprintln!("kept: saved in {:?}", t.elapsed());
+            }
         }
+    }
+
+    /// `library.json` as bytes. Items are written a few thousand at a time, letting go of the
+    /// lock in between, so a big library never holds up the window while it saves. An item
+    /// changed mid-save marks the store dirty again and lands in the next save.
+    fn serialize(&self) -> serde_json::Result<(Vec<u8>, PathBuf)> {
+        let (head, ids, path) = {
+            let lib = self.lock();
+            let head = json!({
+                "version": lib.data.version,
+                "name": lib.data.name,
+                "created": lib.data.created,
+                "folders": lib.data.folders,
+                "smart_folders": lib.data.smart_folders,
+            });
+            let ids: Vec<String> = lib.data.items.iter().map(|i| i.id.clone()).collect();
+            (head, ids, lib.root.join(LIBRARY_FILE))
+        };
+        let mut out = serde_json::to_vec(&head)?;
+        out.pop(); // the closing brace
+        out.extend_from_slice(br#","items":["#);
+        let mut first = true;
+        for chunk in ids.chunks(4000) {
+            let lib = self.lock();
+            for id in chunk {
+                if let Some(it) = lib.get(id) {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    serde_json::to_writer(&mut out, it)?;
+                }
+            }
+        }
+        out.extend_from_slice(b"]}");
+        Ok((out, path))
     }
 
     /// Save every half second while there are changes.
@@ -914,9 +1037,14 @@ impl Store {
         std::thread::Builder::new()
             .name("kept-saver".into())
             .spawn(move || {
+                // Every half second while there are changes, backing off for big libraries so
+                // saving never takes more than a fifth of the time.
+                let mut wait = Duration::from_millis(500);
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(wait);
+                    let t = std::time::Instant::now();
                     me.save_now();
+                    wait = (t.elapsed() * 4).max(Duration::from_millis(500));
                 }
             })
             .ok();

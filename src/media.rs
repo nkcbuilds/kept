@@ -1,5 +1,7 @@
-//! The media worker: builds thumbnails, reads dimensions and extracts colour palettes off the
-//! UI thread. Videos use `ffmpeg`/`ffprobe` when they are on PATH.
+//! The media worker: builds thumbnails and previews, reads dimensions and extracts colour
+//! palettes and hashes off the UI thread. Video goes through Windows' own decoders (with `ffmpeg`
+//! as a fallback when it is on PATH); PSD, RAW, PDF, zip-based design files and audio have
+//! readers here; anything else gets the thumbnail Explorer would show.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +13,8 @@ use crate::library::Store;
 use crate::model::{Kind, Swatch};
 
 pub const THUMB_MAX: u32 = 720;
+/// Longest side of the large preview Quick Look shows for formats it can't draw itself.
+pub const PREVIEW_MAX: u32 = 2048;
 
 pub fn start(store: &Store) {
     let (tx, rx) = mpsc::channel::<String>();
@@ -42,45 +46,176 @@ pub fn start(store: &Store) {
         lib.data
             .items
             .iter()
-            .filter(|it| it.file.is_some() && it.thumb.is_none() && !it.thumb_failed && matches!(it.kind, Kind::Image | Kind::Video))
+            .filter(|it| it.file.is_some() && it.thumb.is_none() && !it.thumb_failed && it.kind != Kind::Note)
             .map(|it| it.id.clone())
             .collect()
     };
     for id in pending {
         store.process(&id);
     }
+    // Content and picture hashes for items added before Kept kept them, at low priority.
+    let store = store.clone();
+    std::thread::Builder::new()
+        .name("kept-hashes".into())
+        .spawn(move || backfill_hashes(&store))
+        .ok();
 }
 
+fn backfill_hashes(store: &Store) {
+    let todo: Vec<(String, Option<PathBuf>, Option<PathBuf>, bool, bool)> = {
+        let lib = store.lock();
+        lib.data
+            .items
+            .iter()
+            .filter(|it| (it.file.is_some() && it.hash.is_empty()) || (it.dhash.is_empty() && it.thumb.is_some()))
+            .map(|it| {
+                let thumb = lib.thumb_path(it);
+                (it.id.clone(), lib.file_path(it), thumb, it.hash.is_empty(), it.dhash.is_empty())
+            })
+            .collect()
+    };
+    // Hashes change nothing on screen except the Duplicates count, so tell the UI in batches
+    // every couple of seconds rather than once per item: a per-item bump would requery a big
+    // library on every frame while this runs.
+    let mut pending = 0usize;
+    let mut last = std::time::Instant::now();
+    let flush = |pending: &mut usize| {
+        if *pending > 0 {
+            store.lock().touch();
+            store.changed();
+            *pending = 0;
+        }
+    };
+    for (id, file, thumb, need_hash, need_dhash) in todo {
+        let hash = if need_hash { file.as_deref().and_then(|f| file_hash(f).ok()) } else { None };
+        let dhash = if need_dhash { thumb.as_deref().and_then(open_image).map(|i| dhash_of(&i)) } else { None };
+        if hash.is_none() && dhash.is_none() {
+            continue;
+        }
+        {
+            let mut lib = store.lock();
+            if let Some(h) = &hash {
+                lib.note_hash(&id, h);
+            }
+            if let Some(it) = lib.get_mut(&id)
+                && let Some(d) = dhash {
+                    it.dhash = d;
+                }
+        }
+        pending += 1;
+        if last.elapsed() > std::time::Duration::from_secs(2) {
+            flush(&mut pending);
+            last = std::time::Instant::now();
+        }
+    }
+    flush(&mut pending);
+}
+
+/// xxh3-128 of a file's bytes, as hex.
+pub fn file_hash(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:032x}", h.digest128()))
+}
+
+pub fn bytes_hash(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+}
+
+/// A 64-bit difference hash: each bit says whether a pixel of a 9×8 grey thumbnail is brighter
+/// than its right neighbour. Near-identical pictures differ in a few bits.
+pub fn dhash_of(img: &DynamicImage) -> String {
+    let g = img.resize_exact(9, 8, image::imageops::FilterType::Triangle).to_luma8();
+    // A flat picture (a blank canvas, a 1×1 placeholder) hashes to all zeros, which sits a few
+    // bits from any simple image; leave it out of "similar" instead. "-" marks it as done so
+    // the backfill doesn't try again.
+    let (lo, hi) = g.pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+    if img.width() < 8 || img.height() < 8 || hi.saturating_sub(lo) < 10 {
+        return "-".to_string();
+    }
+    let mut bits = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            bits = (bits << 1) | u64::from(g.get_pixel(x, y).0[0] > g.get_pixel(x + 1, y).0[0]);
+        }
+    }
+    format!("{bits:016x}")
+}
+
+/// Bits that differ between two difference hashes; `None` when either is missing.
+pub fn dhash_distance(a: &str, b: &str) -> Option<u32> {
+    let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
+    Some((a ^ b).count_ones())
+}
+
+#[derive(Default)]
 struct Result_ {
     thumb: Option<String>,
+    preview: Option<String>,
     width: u32,
     height: u32,
     duration: f64,
+    pages: u32,
     palette: Vec<Swatch>,
+    dhash: String,
     failed: bool,
 }
 
+impl Result_ {
+    fn failed() -> Result_ {
+        Result_ { failed: true, ..Default::default() }
+    }
+}
+
 pub fn process(store: &Store, id: &str) {
-    let (kind, ext, file, thumb_src, root) = {
+    let (kind, ext, file, thumb_src, root, need_hash) = {
         let lib = store.lock();
         let Some(it) = lib.get(id) else { return };
-        (it.kind, it.ext.clone(), lib.file_path(it), it.thumb.as_ref().filter(|t| t.contains(".src.")).map(|t| lib.abs(t)), lib.root.clone())
+        (
+            it.kind,
+            it.ext.clone(),
+            lib.file_path(it),
+            it.thumb.as_ref().filter(|t| t.contains(".src.")).map(|t| lib.abs(t)),
+            lib.root.clone(),
+            it.hash.is_empty() && it.file.is_some(),
+        )
     };
     let thumbs = root.join("thumbs");
-    let r = match (kind, file, thumb_src) {
+    let r = match (kind, file.as_deref(), thumb_src) {
         // A link or page screenshot: shrink it and take its palette.
         (_, _, Some(src)) => image_job(&src, &thumbs, id, false),
-        (Kind::Image, Some(f), _) if ext == "svg" => svg_job(&f),
-        (Kind::Image, Some(f), _) => image_job(&f, &thumbs, id, true),
-        (Kind::Video, Some(f), _) => video_job(&f, &thumbs, id),
+        (Kind::Image, Some(f), _) if ext == "svg" => svg_job(f),
+        (Kind::Image, Some(f), _) => {
+            let r = image_job(f, &thumbs, id, true);
+            if r.failed { document_job(f, &ext, &thumbs, id) } else { r }
+        }
+        (Kind::Video, Some(f), _) => video_job(f, &thumbs, id),
+        (Kind::Audio, Some(f), _) => audio_job(f, &thumbs, id),
+        (Kind::File, Some(f), _) => document_job(f, &ext, &thumbs, id),
         _ => return,
     };
+    let hash = if need_hash { file.as_deref().and_then(|f| file_hash(f).ok()) } else { None };
     {
         let mut lib = store.lock();
+        if let Some(h) = &hash {
+            lib.note_hash(id, h);
+        }
         let rel = r.thumb.as_ref().map(|p| format!("thumbs/{p}"));
         if let Some(it) = lib.get_mut(id) {
             if let Some(rel) = rel {
                 it.thumb = Some(rel);
+            }
+            if let Some(p) = &r.preview {
+                it.preview = Some(format!("thumbs/{p}"));
             }
             if it.kind != Kind::Link {
                 if r.width > 0 {
@@ -94,8 +229,14 @@ pub fn process(store: &Store, id: &str) {
                 it.width = r.width;
                 it.height = r.height;
             }
+            if r.pages > 0 {
+                it.pages = r.pages;
+            }
             if !r.palette.is_empty() {
                 it.palette = r.palette;
+            }
+            if !r.dhash.is_empty() {
+                it.dhash = r.dhash;
             }
             it.thumb_failed = r.failed;
         }
@@ -111,15 +252,14 @@ fn open_image(path: &Path) -> Option<DynamicImage> {
     reader.decode().ok()
 }
 
-fn image_job(src: &Path, thumbs: &Path, id: &str, original: bool) -> Result_ {
-    let Some(img) = open_image(src) else {
-        return Result_ { thumb: None, width: 0, height: 0, duration: 0.0, palette: Vec::new(), failed: original };
-    };
+/// Write `img` (shrunk to `max` on its longest side) as `<stem>.jpg`, or `.png` when it has
+/// real transparency. Returns the file name.
+fn write_image(img: &DynamicImage, dir: &Path, stem: &str, max: u32) -> Option<String> {
     let (w, h) = img.dimensions();
-    let small = if w.max(h) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img.clone() };
+    let small = if w.max(h) > max { img.thumbnail(max, max) } else { img.clone() };
     let has_alpha = small.color().has_alpha() && small.to_rgba8().pixels().any(|p| p.0[3] < 250);
-    let name = if has_alpha { format!("{id}.png") } else { format!("{id}.jpg") };
-    let out = thumbs.join(&name);
+    let name = if has_alpha { format!("{stem}.png") } else { format!("{stem}.jpg") };
+    let out = dir.join(&name);
     let saved = if has_alpha {
         small.to_rgba8().save(&out).is_ok()
     } else {
@@ -130,24 +270,211 @@ fn image_job(src: &Path, thumbs: &Path, id: &str, original: bool) -> Result_ {
             .and_then(|mut f| image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86).encode_image(&rgb).ok())
             .is_some()
     };
-    let palette = palette_of(&small);
+    saved.then_some(name)
+}
+
+fn image_job(src: &Path, thumbs: &Path, id: &str, original: bool) -> Result_ {
+    let Some(img) = open_image(src) else {
+        return Result_ { failed: original, ..Default::default() };
+    };
+    let (w, h) = img.dimensions();
+    let small = if w.max(h) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
+    let thumb = write_image(&small, thumbs, id, THUMB_MAX);
     Result_ {
-        thumb: saved.then_some(name),
+        failed: thumb.is_none() && original,
+        thumb,
         width: w,
         height: h,
-        duration: 0.0,
-        palette,
-        failed: !saved && original,
+        palette: palette_of(&small),
+        dhash: dhash_of(&small),
+        ..Default::default()
     }
+}
+
+/// A picture Kept made from a file it can't show directly: keep a thumbnail and, for Quick
+/// Look, a large preview.
+fn picture_result(img: DynamicImage, thumbs: &Path, id: &str, dims: Option<(u32, u32)>) -> Result_ {
+    let (w, h) = dims.unwrap_or_else(|| img.dimensions());
+    let big = if img.width().max(img.height()) > PREVIEW_MAX { img.thumbnail(PREVIEW_MAX, PREVIEW_MAX) } else { img };
+    let preview = (big.width().max(big.height()) > THUMB_MAX).then(|| write_image(&big, thumbs, &format!("{id}.preview"), PREVIEW_MAX)).flatten();
+    let small = big.thumbnail(THUMB_MAX, THUMB_MAX);
+    let thumb = write_image(&small, thumbs, id, THUMB_MAX);
+    Result_ {
+        failed: thumb.is_none(),
+        thumb,
+        preview,
+        width: w,
+        height: h,
+        palette: palette_of(&small),
+        dhash: dhash_of(&small),
+        ..Default::default()
+    }
+}
+
+/// Design files, documents, RAW photos, fonts and anything else: Kept's own readers first, then
+/// whatever Windows can preview.
+fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
+    match ext {
+        "psd" | "psb" => {
+            if let Some((img, dims)) = psd_image(src) {
+                return picture_result(img, thumbs, id, Some(dims));
+            }
+        }
+        "pdf" | "ai" => {
+            #[cfg(windows)]
+            if let Some((img, pages)) = crate::winmedia::pdf_first_page(src, PREVIEW_MAX) {
+                let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
+                r.pages = pages;
+                return r;
+            }
+        }
+        e if RAW_EXTS.contains(&e) => {
+            if let Some(img) = raw_preview(src) {
+                return picture_result(img, thumbs, id, None);
+            }
+        }
+        "ttf" | "otf" | "ttc" => {
+            if let Some(img) = font_specimen(src) {
+                let mut r = picture_result(img, thumbs, id, None);
+                (r.width, r.height) = (0, 0);
+                return r;
+            }
+        }
+        e if ZIP_PREVIEW_EXTS.contains(&e) => {
+            if let Some(img) = zip_preview(src) {
+                return picture_result(img, thumbs, id, None);
+            }
+        }
+        _ => {}
+    }
+    #[cfg(windows)]
+    if let Some(img) = crate::winmedia::shell_thumbnail(src, PREVIEW_MAX) {
+        // Shell thumbnails of documents are a picture of the file, not its pixels: keep its
+        // shape for the grid but don't claim it as the file's dimensions.
+        let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
+        if !matches!(crate::library::kind_for_ext(ext), Kind::Image) {
+            r.width = 0;
+            r.height = 0;
+        }
+        return r;
+    }
+    Result_::failed()
+}
+
+pub const RAW_EXTS: [&str; 14] = ["cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "orf", "rw2", "raf", "pef", "srw"];
+pub const ZIP_PREVIEW_EXTS: [&str; 14] = ["sketch", "kra", "ora", "xd", "procreate", "key", "pages", "numbers", "docx", "pptx", "xlsx", "3mf", "epub", "afdesign"];
+
+fn psd_image(src: &Path) -> Option<(DynamicImage, (u32, u32))> {
+    let bytes = std::fs::read(src).ok()?;
+    let psd = std::panic::catch_unwind(|| psd::Psd::from_bytes(&bytes).ok()).ok().flatten()?;
+    let (w, h) = (psd.width(), psd.height());
+    let rgba = std::panic::catch_unwind(|| psd.rgba()).ok()?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)?;
+    Some((DynamicImage::ImageRgba8(img), (w, h)))
+}
+
+/// The biggest JPEG a RAW file carries for previews.
+fn raw_preview(src: &Path) -> Option<DynamicImage> {
+    let bytes = std::fs::read(src).ok()?;
+    let mut best: Option<(u64, usize)> = None;
+    let mut i = 0;
+    let mut tried = 0;
+    while i + 4 < bytes.len() && tried < 64 {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF && matches!(bytes[i + 3], 0xC0..=0xFE) {
+            tried += 1;
+            let dims = ImageReader::with_format(std::io::Cursor::new(&bytes[i..]), image::ImageFormat::Jpeg).into_dimensions().ok();
+            if let Some((w, h)) = dims {
+                let area = w as u64 * h as u64;
+                if area > 160 * 120 && best.is_none_or(|(a, _)| area > a) {
+                    best = Some((area, i));
+                }
+            }
+        }
+        i += 1;
+    }
+    let (_, at) = best?;
+    let img = image::load_from_memory_with_format(&bytes[at..], image::ImageFormat::Jpeg).ok()?;
+    Some(img)
+}
+
+/// The preview picture inside a zip-based file (Sketch, Krita, Keynote, Office…).
+fn zip_preview(src: &Path) -> Option<DynamicImage> {
+    let f = std::fs::File::open(src).ok()?;
+    let mut z = zip::ZipArchive::new(std::io::BufReader::new(f)).ok()?;
+    let mut best: Option<(u64, usize)> = None;
+    for i in 0..z.len() {
+        let Ok(e) = z.by_index(i) else { continue };
+        let name = e.name().to_ascii_lowercase();
+        let pic = name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg");
+        let hinted = ["preview", "thumbnail", "mergedimage", "quicklook"].iter().any(|k| name.contains(k));
+        if pic && hinted && best.is_none_or(|(n, _)| e.size() > n) {
+            best = Some((e.size(), i));
+        }
+    }
+    let (_, i) = best?;
+    let mut e = z.by_index(i).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut e, &mut buf).ok()?;
+    image::load_from_memory(&buf).ok()
+}
+
+/// A specimen card for a font file: a large "Aa", the family name and a pangram.
+fn font_specimen(src: &Path) -> Option<DynamicImage> {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let bytes = std::fs::read(src).ok()?;
+    let font = FontRef::try_from_slice_and_index(&bytes, 0).ok()?;
+    let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
+    let family = face
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == ttf_parser::name_id::FULL_NAME || n.name_id == ttf_parser::name_id::FAMILY)
+        .find_map(|n| n.to_string())
+        .unwrap_or_else(|| src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+    let (w, h) = (720u32, 720u32);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([0xf5, 0xf4, 0xf0, 255]));
+    let mut draw = |text: &str, px: f32, x: f32, baseline: f32, rgb: [u8; 3], max_w: f32| {
+        let sf = font.as_scaled(PxScale::from(px));
+        let mut pen = x;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                pen += sf.kern(p, gid);
+            }
+            let adv = sf.h_advance(gid);
+            if pen + adv > x + max_w {
+                break;
+            }
+            let g = gid.with_scale_and_position(PxScale::from(px), ab_glyph::point(pen, baseline));
+            if let Some(o) = font.outline_glyph(g) {
+                let b = o.px_bounds();
+                o.draw(|gx, gy, c| {
+                    let (px_, py_) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
+                    if px_ >= 0 && py_ >= 0 && (px_ as u32) < w && (py_ as u32) < h {
+                        let d = img.get_pixel_mut(px_ as u32, py_ as u32);
+                        for k in 0..3 {
+                            d.0[k] = (d.0[k] as f32 * (1.0 - c) + rgb[k] as f32 * c) as u8;
+                        }
+                    }
+                });
+            }
+            pen += adv;
+            prev = Some(gid);
+        }
+    };
+    draw("Aa", 300.0, 56.0, 390.0, [0x16, 0x16, 0x16], 620.0);
+    draw(&family, 40.0, 60.0, 520.0, [0x16, 0x16, 0x16], 600.0);
+    draw("The quick brown fox jumps", 30.0, 60.0, 590.0, [0x6a, 0x6a, 0x66], 600.0);
+    draw("ABCDEFGHIJKLM 0123456789", 30.0, 60.0, 636.0, [0x6a, 0x6a, 0x66], 600.0);
+    Some(DynamicImage::ImageRgba8(img))
 }
 
 fn svg_job(src: &Path) -> Result_ {
     // Rune rasterises SVG itself; read the intrinsic size for layout.
     let text = std::fs::read_to_string(src).unwrap_or_default();
     let (w, h) = svg_size(&text).unwrap_or((512, 512));
-    Result_ { thumb: None, width: w, height: h, duration: 0.0, palette: Vec::new(), failed: false }
+    Result_ { width: w, height: h, ..Default::default() }
 }
-
 fn svg_size(svg: &str) -> Option<(u32, u32)> {
     let open = svg.find("<svg")?;
     let tag = &svg[open..open + svg[open..].find('>')?];
@@ -192,8 +519,51 @@ fn hide_window(c: &mut Command) {
 fn hide_window(_: &mut Command) {}
 
 fn video_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
-    let mut r = Result_ { thumb: None, width: 0, height: 0, duration: 0.0, palette: Vec::new(), failed: true };
-    let Some(ff) = ffmpeg() else { return r };
+    // Windows' own decoders (Media Foundation) through Rune first; ffmpeg, then the shell, for
+    // containers Windows can't open.
+    if let Some(r) = video_rune(src, thumbs, id) {
+        return r;
+    }
+    if let Some(r) = video_ffmpeg(src, thumbs, id) {
+        return r;
+    }
+    #[cfg(windows)]
+    if let Some(img) = crate::winmedia::shell_thumbnail(src, THUMB_MAX) {
+        let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
+        r.preview = None;
+        return r;
+    }
+    Result_::failed()
+}
+
+fn video_rune(src: &Path, thumbs: &Path, id: &str) -> Option<Result_> {
+    let info = rune::probe_media(rune::MediaSource::from(src.to_path_buf())).ok()?;
+    let duration = info.duration.unwrap_or(0.0);
+    let at = if duration > 0.0 { (duration * 0.15).min(1.5) } else { 0.5 };
+    let strip = rune::Thumbnails::request(rune::MediaSource::from(src.to_path_buf()))
+        .at(at)
+        .max_size(THUMB_MAX)
+        .precision(rune::ThumbnailPrecision::NearestKeyframe)
+        .start();
+    strip.wait();
+    let (w, h, rgba) = strip.frame(0)?.pixels().to_rgba()?;
+    let img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?);
+    let thumb = write_image(&img, thumbs, id, THUMB_MAX)?;
+    let (nw, nh) = info.natural_size.unwrap_or((w, h));
+    Some(Result_ {
+        thumb: Some(thumb),
+        width: nw,
+        height: nh,
+        duration,
+        palette: palette_of(&img),
+        dhash: dhash_of(&img),
+        ..Default::default()
+    })
+}
+
+fn video_ffmpeg(src: &Path, thumbs: &Path, id: &str) -> Option<Result_> {
+    let ff = ffmpeg()?;
+    let mut r = Result_::default();
     // Duration and size from ffmpeg's own banner (ffprobe may be missing).
     let mut probe = Command::new(&ff);
     probe.arg("-hide_banner").arg("-i").arg(src);
@@ -229,17 +599,79 @@ fn video_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
         .args(["-frames:v", "1", "-vf", &format!("scale='min({THUMB_MAX},iw)':-2"), "-q:v", "3"])
         .arg(&out);
     hide_window(&mut cmd);
-    if cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists() {
-        if let Some(img) = open_image(&out) {
-            r.palette = palette_of(&img);
-            if r.width == 0 {
-                (r.width, r.height) = img.dimensions();
+    if !(cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists()) {
+        return None;
+    }
+    if let Some(img) = open_image(&out) {
+        r.palette = palette_of(&img);
+        r.dhash = dhash_of(&img);
+        if r.width == 0 {
+            (r.width, r.height) = img.dimensions();
+        }
+    }
+    r.thumb = Some(name);
+    Some(r)
+}
+
+/// Audio: a waveform picture and the length.
+fn audio_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
+    let too_big = std::fs::metadata(src).map(|m| m.len() > 80 << 20).unwrap_or(true);
+    let clip = if too_big { None } else { rune::AudioClip::from_file(src).ok() };
+    let Some(clip) = clip else {
+        #[cfg(windows)]
+        if let Some(img) = crate::winmedia::shell_thumbnail(src, THUMB_MAX) {
+            let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
+            (r.width, r.height, r.preview) = (0, 0, None);
+            return r;
+        }
+        return Result_::failed();
+    };
+    let ch = clip.channels().max(1) as usize;
+    let samples = clip.samples();
+    let frames = samples.len() / ch;
+    const BARS: usize = 60;
+    let mut peaks = vec![0f32; BARS];
+    if frames > 0 {
+        for (b, peak) in peaks.iter_mut().enumerate() {
+            let (a, z) = (b * frames / BARS, ((b + 1) * frames / BARS).max(b * frames / BARS + 1).min(frames));
+            let mut sum = 0f32;
+            let step = ((z - a) / 2048).max(1);
+            let mut n = 0;
+            for f in (a..z).step_by(step) {
+                let v = samples[f * ch].abs();
+                sum += v * v;
+                n += 1;
+            }
+            *peak = (sum / n.max(1) as f32).sqrt();
+        }
+    }
+    let max = peaks.iter().cloned().fold(0.0001f32, f32::max);
+    let (w, h) = (720u32, 360u32);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([0x1d, 0x1d, 0x1f, 255]));
+    let pitch = w as f32 / BARS as f32;
+    let bar_w = (pitch * 0.62).max(3.0);
+    for (b, p) in peaks.iter().enumerate() {
+        let k = (p / max).powf(0.7);
+        let bh = (k * h as f32 * 0.62).max(6.0);
+        let x0 = (b as f32 * pitch + (pitch - bar_w) / 2.0) as u32;
+        let y0 = ((h as f32 - bh) / 2.0) as u32;
+        let t = b as f32 / BARS as f32;
+        // Kept's amber, fading toward the right.
+        let col = image::Rgba([0xff, (0xc4 as f32 - 40.0 * t) as u8, (0x2e as f32 * (1.0 - t)) as u8, 255]);
+        for y in y0..(y0 + bh as u32).min(h) {
+            for x in x0..(x0 + bar_w as u32).min(w) {
+                img.put_pixel(x, y, col);
             }
         }
-        r.thumb = Some(name);
-        r.failed = false;
     }
-    r
+    let img = DynamicImage::ImageRgba8(img);
+    let thumb = write_image(&img, thumbs, id, THUMB_MAX);
+    Result_ {
+        failed: thumb.is_none(),
+        thumb,
+        duration: clip.duration().as_secs_f64(),
+        ..Default::default()
+    }
 }
 
 /// Up to six dominant colours, by 4-bit-per-channel buckets merged by distance.
@@ -304,4 +736,25 @@ pub fn parse_hex(hex: &str) -> Option<[f32; 3]> {
     }
     let v = u32::from_str_radix(&h, 16).ok()?;
     Some([((v >> 16) & 255) as f32, ((v >> 8) & 255) as f32, (v & 255) as f32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similarity_hash() {
+        let mut img = image::RgbaImage::new(64, 40);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            let v = if (x / 8) % 2 == 0 { 30 } else { 220 };
+            *p = image::Rgba([v, v, v, 255]);
+        }
+        let a = dhash_of(&DynamicImage::ImageRgba8(img.clone()));
+        let b = dhash_of(&DynamicImage::ImageRgba8(image::imageops::resize(&img, 32, 20, image::imageops::FilterType::Triangle)));
+        assert!(dhash_distance(&a, &b).is_some_and(|d| d <= 6), "{a} vs {b}");
+        // A flat picture gets no hash, so it matches nothing.
+        let flat = dhash_of(&DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 40, image::Rgba([0, 255, 0, 255]))));
+        assert_eq!(flat, "-");
+        assert_eq!(dhash_distance(&a, &flat), None);
+    }
 }

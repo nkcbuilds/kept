@@ -13,6 +13,7 @@ pub enum Kind {
     Link,
     Note,
     File,
+    Audio,
 }
 
 impl Kind {
@@ -23,6 +24,7 @@ impl Kind {
             Kind::Link => "Link",
             Kind::Note => "Note",
             Kind::File => "File",
+            Kind::Audio => "Audio",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -31,11 +33,12 @@ impl Kind {
             "video" | "videos" => Kind::Video,
             "link" | "links" | "page" | "bookmark" => Kind::Link,
             "note" | "notes" | "text" => Kind::Note,
-            "file" | "files" => Kind::File,
+            "file" | "files" | "document" | "documents" => Kind::File,
+            "audio" | "sound" | "music" => Kind::Audio,
             _ => return None,
         })
     }
-    pub const ALL: [Kind; 5] = [Kind::Image, Kind::Video, Kind::Link, Kind::Note, Kind::File];
+    pub const ALL: [Kind; 6] = [Kind::Image, Kind::Video, Kind::Audio, Kind::Link, Kind::Note, Kind::File];
 }
 
 /// One colour of an item's palette: `hex` like `#a1b2c3`, `ratio` its share of the picture.
@@ -92,6 +95,30 @@ pub struct Item {
     pub origin: String,
     /// The thumbnail could not be made; the grid shows a placeholder.
     pub thumb_failed: bool,
+    /// A large preview for Quick Look, for formats Kept can't draw itself (PSD, PDF, RAW…).
+    pub preview: Option<String>,
+    /// Pages, for PDF and other documents.
+    pub pages: u32,
+    /// Content hash of the stored file (xxh3-128, hex), for finding duplicates.
+    pub hash: String,
+    /// Perceptual difference hash of the picture (64 bits, hex), for finding similar images.
+    pub dhash: String,
+    /// Comments pinned to areas of the picture.
+    pub annotations: Vec<Annotation>,
+}
+
+/// A comment on an area of an item's picture. The rectangle is in fractions of the picture's
+/// width and height, so it survives any display size; `w` and `h` of 0 mark a point.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Annotation {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+    pub added: i64,
 }
 
 impl Item {

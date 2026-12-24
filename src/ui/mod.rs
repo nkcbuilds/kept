@@ -35,6 +35,27 @@ pub use grid::GridModel;
 pub enum Layout {
     Justified,
     Grid,
+    Masonry,
+    List,
+}
+
+impl Layout {
+    pub fn id(self) -> &'static str {
+        match self {
+            Layout::Justified => "justified",
+            Layout::Grid => "grid",
+            Layout::Masonry => "masonry",
+            Layout::List => "list",
+        }
+    }
+    pub fn from_id(s: &str) -> Layout {
+        match s {
+            "grid" => Layout::Grid,
+            "masonry" => Layout::Masonry,
+            "list" => Layout::List,
+            _ => Layout::Justified,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +87,7 @@ pub enum Modal {
     Folder { id: Option<String>, parent: Option<String>, name: TextEdit, tags: TextEdit, desc: TextEdit },
     Smart { id: Option<String>, name: TextEdit, match_all: bool, rules: Vec<RuleDraft> },
     RenameTag { from: String, to: TextEdit },
+    BatchRename { pattern: TextEdit },
     Settings { tab: u8 },
     Confirm { title: String, body: String, action: ConfirmAction },
 }
@@ -94,6 +116,31 @@ pub enum Popover {
 pub struct QuickLook {
     pub id: String,
     pub player: Option<Player>,
+    /// The comments panel is open: drag on the picture to mark an area.
+    pub comments: bool,
+    /// The area being marked, in fractions of the picture: x, y, w, h.
+    pub draft: Option<[f32; 4]>,
+    pub note: TextEdit,
+}
+
+impl QuickLook {
+    pub fn new(id: String, player: Option<Player>) -> QuickLook {
+        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default() }
+    }
+}
+
+/// Where looking for a new version of Kept stands.
+#[derive(Clone, Debug, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::install::Release),
+    Installing,
+    /// Installed; restart to use this version.
+    Ready(String),
+    Failed(String),
 }
 
 pub struct Toast {
@@ -150,12 +197,16 @@ pub struct State {
     pub scale: std::cell::Cell<f32>,
     /// Whether Kept starts with Windows; `None` until the registry has been read.
     pub login: Option<bool>,
+    pub plugins: Vec<crate::plugins::Plugin>,
+    pub update: UpdateState,
+    /// Global shortcuts registered with Windows, to take back when they're turned off.
+    pub shortcut_ids: Vec<rune::ShortcutId>,
 }
 
 impl State {
     fn new(store: Store) -> State {
         let settings = Settings::load();
-        let layout = if settings.layout == "grid" { Layout::Grid } else { Layout::Justified };
+        let layout = Layout::from_id(&settings.layout);
         let sort = Sort {
             key: SortKey::from_id(&settings.sort).unwrap_or(SortKey::Added),
             desc: settings.sort_desc,
@@ -195,6 +246,9 @@ impl State {
             frame: std::cell::Cell::new(0),
             scale: std::cell::Cell::new(1.0),
             login: None,
+            plugins: crate::plugins::list(),
+            update: UpdateState::Idle,
+            shortcut_ids: Vec::new(),
         };
         s.rev = s.store.lock().rev;
         s
@@ -205,14 +259,23 @@ impl State {
         let lib = self.store.lock();
         let key = (lib.rev, self.view.clone(), self.filters.clone(), self.sort);
         let mut c = self.cache.borrow_mut();
+        let timing = std::env::var_os("KEPT_TIMING").is_some();
         if c.key.as_ref() != Some(&key) {
+            let t = std::time::Instant::now();
             let idx = filter::query(&lib, &self.view, &self.filters, self.sort);
             c.list = Rc::new(idx.into_iter().map(|i| lib.data.items[i].id.clone()).collect());
             c.key = Some(key);
+            if timing {
+                eprintln!("kept: query {} items in {:?}", c.list.len(), t.elapsed());
+            }
         }
         if c.counts_rev != Some(lib.rev) {
+            let t = std::time::Instant::now();
             c.counts = Rc::new(filter::counts(&lib));
             c.counts_rev = Some(lib.rev);
+            if timing {
+                eprintln!("kept: counts in {:?}", t.elapsed());
+            }
         }
         (c.list.clone(), c.counts.clone())
     }
@@ -327,7 +390,7 @@ impl State {
 
     /// Options for things added from the window: into the open folder, tagged with the open tag.
     pub fn add_opts(&self, origin: &str) -> AddOpts {
-        let mut o = AddOpts { origin: origin.into(), ..Default::default() };
+        let mut o = AddOpts { origin: origin.into(), allow_duplicate: !self.settings.skip_duplicates, ..Default::default() };
         if let Some(f) = self.current_folder() {
             o.folders.push(f);
         }
@@ -342,7 +405,7 @@ impl State {
             return; // snapshots and scenes never touch the user's settings
         }
         self.settings.thumb_size = self.thumb;
-        self.settings.layout = if self.layout == Layout::Grid { "grid".into() } else { "justified".into() };
+        self.settings.layout = self.layout.id().into();
         self.settings.show_inspector = self.show_inspector;
         self.settings.sort = self.sort.key.id().into();
         self.settings.sort_desc = self.sort.desc;
@@ -358,7 +421,9 @@ impl State {
         let handle = self.handle.clone();
         self.toast(format!("Importing {}…", if paths.len() == 1 { "1 item".into() } else { format!("{} items", paths.len()) }), tx);
         std::thread::spawn(move || {
+            let before = store.lock().dup_hits;
             let ids = ops::import_paths(&store, &paths, &opts);
+            let reused = (store.lock().dup_hits - before) as usize;
             if let Some(h) = handle {
                 h.update(move |s: &mut State, tx| {
                     let n = ids.len();
@@ -367,7 +432,16 @@ impl State {
                         s.anchor = ids.last().cloned();
                         s.load_inspector();
                     }
-                    s.toast(if n == 1 { "Added 1 item".to_string() } else { format!("Added {n} items") }, tx);
+                    let added = n.saturating_sub(reused);
+                    let mut msg = if added == 1 { "Added 1 item".to_string() } else { format!("Added {added} items") };
+                    if reused > 0 {
+                        msg = if added == 0 {
+                            if reused == 1 { "Already in your library".to_string() } else { format!("All {reused} are already in your library") }
+                        } else {
+                            format!("{msg} · {reused} already here")
+                        };
+                    }
+                    s.toast(msg, tx);
                 });
             }
         });
@@ -527,16 +601,48 @@ pub fn run() {
             ("quicklook", |s| {
                 scene_selected(s);
                 if let Some(id) = s.selection.first().cloned() {
-                    s.quick = Some(QuickLook { id, player: None });
+                    s.quick = Some(QuickLook::new(id, None));
+                }
+            }),
+            ("comments", |s| {
+                scene_selected(s);
+                if let Some(id) = s.selection.first().cloned() {
+                    s.store.edit(|lib| {
+                        if let Some(it) = lib.get_mut(&id) {
+                            it.annotations = vec![
+                                crate::model::Annotation { id: "a1".into(), x: 0.08, y: 0.1, w: 0.3, h: 0.25, text: "Love this type pairing".into(), added: 0 },
+                                crate::model::Annotation { id: "a2".into(), x: 0.6, y: 0.55, w: 0.0, h: 0.0, text: "Button colour for the launch page".into(), added: 0 },
+                            ];
+                        }
+                    });
+                    let mut q = QuickLook::new(id, None);
+                    q.comments = true;
+                    s.quick = Some(q);
                 }
             }),
             ("tags", |s| s.set_view(View::AllTags)),
+            ("masonry", |s| {
+                s.layout = Layout::Masonry;
+                scene_selected(s);
+            }),
+            ("list", |s| {
+                s.layout = Layout::List;
+                scene_selected(s);
+            }),
+            ("settings-capture", |s| s.modal = Some(Modal::Settings { tab: 1 })),
+            ("settings-plugins", |s| s.modal = Some(Modal::Settings { tab: 2 })),
+            ("settings-about", |s| s.modal = Some(Modal::Settings { tab: 5 })),
+            ("rename", |s| {
+                let (list, _) = s.list();
+                s.selection = list.iter().take(3).cloned().collect();
+                s.modal = Some(Modal::BatchRename { pattern: TextEdit::new("Moodboard {n}") });
+            }),
             ("settings", |s| {
                 s.login = Some(true);
                 s.modal = Some(Modal::Settings { tab: 0 });
             }),
-            ("settings-extension", |s| s.modal = Some(Modal::Settings { tab: 1 })),
-            ("settings-agents", |s| s.modal = Some(Modal::Settings { tab: 2 })),
+            ("settings-extension", |s| s.modal = Some(Modal::Settings { tab: 3 })),
+            ("settings-agents", |s| s.modal = Some(Modal::Settings { tab: 4 })),
             ("smart", |s| actions::open_smart_editor(s, None)),
             ("addlink", |s| actions::open_add_link(s)),
             ("multi", |s| {
@@ -574,7 +680,16 @@ pub fn run() {
     }
     let handle = app.handle();
     if !headless {
+        crate::install::cleanup_after_update();
         crate::tray::start(handle.clone());
+        let h = handle.clone();
+        // Global shortcuts and the daily update check, once the app is up.
+        handle.update(move |s: &mut State, _| {
+            if s.settings.global_shortcuts {
+                actions::register_shortcuts(s, &h);
+            }
+            actions::maybe_check_updates(s);
+        });
         let h = handle.clone();
         std::thread::spawn(move || {
             let on = crate::tray::starts_with_windows();

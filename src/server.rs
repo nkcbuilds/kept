@@ -342,6 +342,35 @@ fn route(req: &Req, store: &Store) -> R {
             let lib = store.lock();
             Ok(Reply::Json(lib.get(id).map(|it| lib.public_item(it)).unwrap_or(Value::Null)))
         }
+        ("POST", ["items", id, "comments"]) => {
+            let b = body_json(req)?;
+            let text = b["text"].as_str().or(b["comment"].as_str()).unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                return Err(bad("text is required"));
+            }
+            let f = |k: &str| b[k].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+            let a = crate::model::Annotation { id: crate::library::new_id(), x: f("x"), y: f("y"), w: f("w"), h: f("h"), text, added: crate::library::now_ms() };
+            let ok = store.edit(|lib| match lib.get_mut(id) {
+                Some(it) => {
+                    it.annotations.push(a);
+                    true
+                }
+                None => false,
+            });
+            if !ok {
+                return Err((404, "No such item".into()));
+            }
+            let lib = store.lock();
+            Ok(Reply::Json(lib.get(id).map(|it| lib.public_item(it)).unwrap_or(Value::Null)))
+        }
+        ("DELETE", ["items", id, "comments", cid]) => {
+            store.edit(|lib| {
+                if let Some(it) = lib.get_mut(id) {
+                    it.annotations.retain(|a| a.id != *cid);
+                }
+            });
+            Ok(Reply::Json(json!({ "ok": true })))
+        }
         ("DELETE", ["items", id]) => {
             store.edit(|lib| lib.trash(&[id.to_string()]));
             Ok(Reply::Json(json!({ "ok": true })))
@@ -400,6 +429,7 @@ fn opts_from_json(store: &Store, b: &Value, default_origin: &str) -> AddOpts {
         source_url: s("srcUrl"),
         origin: b["origin"].as_str().unwrap_or(default_origin).to_string(),
         rating: b["rating"].as_u64().unwrap_or(0).min(5) as u8,
+        allow_duplicate: b["allowDuplicate"].as_bool().unwrap_or(false),
     }
 }
 
@@ -453,6 +483,8 @@ fn search(store: &Store, req: &Req) -> Value {
             Some(fd) => View::Folder(fd.id.clone()),
             None => return json!({ "count": 0, "total": 0, "items": [] }),
         },
+        None if req.q("similar").is_some_and(|s| !s.is_empty()) => View::Similar(req.q("similar").unwrap_or("").to_string()),
+        None if req.q("duplicates").is_some_and(|d| d == "1" || d == "true") => View::Duplicates,
         None => match req.q("smart") {
             Some(s) => lib
                 .data

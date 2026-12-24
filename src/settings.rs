@@ -18,6 +18,14 @@ pub struct Settings {
     pub show_names: bool,
     /// Closing the window leaves Kept running in the tray, so the extension and agents can save.
     pub close_to_tray: bool,
+    /// System-wide shortcuts: capture an area or the screen, save the clipboard, show Kept.
+    pub global_shortcuts: bool,
+    /// Adding a file that's already in the library files the existing item instead.
+    pub skip_duplicates: bool,
+    /// Look for a new release once a day.
+    pub check_updates: bool,
+    /// When Kept last looked, in ms since the epoch.
+    pub last_update_check: i64,
 }
 
 impl Default for Settings {
@@ -32,6 +40,10 @@ impl Default for Settings {
             sort_desc: true,
             show_names: false,
             close_to_tray: true,
+            global_shortcuts: true,
+            skip_duplicates: true,
+            check_updates: true,
+            last_update_check: 0,
         }
     }
 }

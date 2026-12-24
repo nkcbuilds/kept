@@ -18,6 +18,14 @@ use crate::model::Kind;
 pub struct Cell {
     pub id: String,
     pub w: f32,
+    /// The tile's own height, for masonry columns (other layouts use the row's).
+    pub h: f32,
+    pub rating: u8,
+    pub tags: Vec<String>,
+    pub size: u64,
+    pub dims: (u32, u32),
+    pub added: i64,
+    pub comments: usize,
     pub kind: Kind,
     pub name: String,
     pub image: Option<PathBuf>,
@@ -30,9 +38,19 @@ pub struct Cell {
     pub liked: bool,
 }
 
+/// A tile's place in the layout. The rest of what it draws is read when its row is built.
+pub struct Slot {
+    pub id: String,
+    pub w: f32,
+    /// The tile's own height, for masonry columns (other layouts use the row's).
+    pub h: f32,
+}
+
 pub struct GridRow {
     pub h: f32,
-    pub cells: Vec<Cell>,
+    pub cells: Vec<Slot>,
+    /// Masonry: how many of `cells` (in order) fall in each column.
+    pub columns: Vec<usize>,
 }
 
 pub struct GridModel {
@@ -44,23 +62,20 @@ pub struct GridModel {
 }
 
 const PAD: f32 = 16.0;
+const LIST_ROW_H: f32 = 56.0;
 const LABEL_H: f32 = 24.0;
 /// Room on the right kept for the overlay scroll bar.
 const SCROLLBAR: f32 = 0.0;
 
-fn build(s: &State, list: &[String], width: f32) -> GridModel {
-    let lib = s.store.lock();
-    let gap = th::GAP;
-    let target = s.thumb;
-    let w = width.max(120.0);
-    let cell_of = |id: &str, cw: f32| -> Option<Cell> {
-        let it = lib.get(id)?;
-        let image = lib
-            .thumb_path(it)
-            .filter(|p| !p.to_string_lossy().contains(".src."))
-            .or_else(|| if it.kind == Kind::Image && it.ext == "svg" { lib.file_path(it) } else { None });
-        let excerpt: String = it
-            .content
+/// Everything a tile draws, read from the library when its row comes on screen.
+fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
+    let it = lib.get(&slot.id)?;
+    let image = lib
+        .thumb_path(it)
+        .filter(|p| !p.to_string_lossy().contains(".src."))
+        .or_else(|| if it.kind == Kind::Image && it.ext == "svg" { lib.file_path(it) } else { None });
+    let excerpt: String = if it.kind == Kind::Note {
+        it.content
             .lines()
             .map(|l| l.trim().trim_start_matches('#').trim())
             .filter(|l| !l.is_empty())
@@ -69,22 +84,39 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
             .join(" ")
             .chars()
             .take(400)
-            .collect();
-        Some(Cell {
-            id: it.id.clone(),
-            w: cw,
-            kind: it.kind,
-            name: it.name.clone(),
-            image,
-            file: lib.file_path(it),
-            ext: it.ext.clone(),
-            duration: it.duration,
-            site: it.site.clone(),
-            url: it.url.clone(),
-            excerpt,
-            liked: it.liked,
-        })
+            .collect()
+    } else {
+        String::new()
     };
+    Some(Cell {
+        id: it.id.clone(),
+        w: slot.w,
+        h: slot.h,
+        rating: it.rating,
+        tags: it.tags.clone(),
+        size: it.size,
+        dims: (it.width, it.height),
+        added: it.added,
+        comments: it.annotations.len(),
+        kind: it.kind,
+        name: it.name.clone(),
+        image,
+        file: lib.file_path(it),
+        ext: it.ext.clone(),
+        duration: it.duration,
+        site: it.site.clone(),
+        url: it.url.clone(),
+        excerpt,
+        liked: it.liked,
+    })
+}
+
+fn build(s: &State, list: &[String], width: f32) -> GridModel {
+    let lib = s.store.lock();
+    let gap = th::GAP;
+    let target = s.thumb;
+    let w = width.max(120.0);
+    let cell_of = |id: &str, cw: f32| -> Option<Slot> { Some(Slot { id: id.to_string(), w: cw, h: 0.0 }) };
     let mut rows = Vec::new();
     match s.layout {
         Layout::Justified => {
@@ -99,7 +131,7 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                 if last {
                     h = h.min(target);
                 }
-                let mut cells: Vec<Cell> = cur.iter().filter_map(|(id, a)| cell_of(id, (a * h).floor())).collect();
+                let mut cells: Vec<Slot> = cur.iter().filter_map(|(id, a)| cell_of(id, (a * h).floor())).collect();
                 // Give the pixels flooring dropped to the last tile, so full rows end flush.
                 if !last {
                     let extra = (w - cells_w(&cells) - gaps).max(0.0);
@@ -107,7 +139,7 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                         lc.w += extra;
                     }
                 }
-                rows.push(GridRow { h: h.floor(), cells });
+                rows.push(GridRow { h: h.floor(), cells, columns: Vec::new() });
                 cur.clear();
                 *sum = 0.0;
             };
@@ -127,7 +159,57 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
             let size = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             for chunk in list.chunks(cols) {
                 let cells = chunk.iter().filter_map(|id| cell_of(id, size)).collect();
-                rows.push(GridRow { h: size, cells });
+                rows.push(GridRow { h: size, cells, columns: Vec::new() });
+            }
+        }
+        Layout::Masonry => {
+            // Columns, each tile at its own height, built in bands of a few tiles per column so
+            // the grid stays virtualised. Inside a band each tile goes to the shortest column;
+            // the columns are then evened out (a gentle crop) so bands meet without gaps.
+            let cols = (((w + gap) / (target * 1.25 + gap)).floor() as usize).max(1);
+            let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+            let per_band = cols * 5;
+            let n_bands = list.len().div_ceil(per_band);
+            for (b, chunk) in list.chunks(per_band).enumerate() {
+                let last = b + 1 == n_bands;
+                let mut columns: Vec<Vec<(String, f32)>> = vec![Vec::new(); cols];
+                let mut heights = vec![0.0f32; cols];
+                for id in chunk {
+                    let Some(it) = lib.get(id) else { continue };
+                    let th_ = cw / it.aspect().clamp(0.45, 2.6);
+                    let c = (0..cols).min_by(|&a, &b| heights[a].total_cmp(&heights[b])).unwrap_or(0);
+                    columns[c].push((id.clone(), th_));
+                    heights[c] += th_ + gap;
+                }
+                let band = heights.iter().cloned().fold(0.0f32, f32::max) - gap;
+                let mut cells = Vec::new();
+                let mut lens = Vec::new();
+                for col_items in &columns {
+                    let total: f32 = col_items.iter().map(|(_, h)| h).sum();
+                    let gaps = gap * (col_items.len() as f32 - 1.0).max(0.0);
+                    let k = if last || total <= 0.0 { 1.0 } else { ((band - gaps) / total).max(0.5) };
+                    let mut used = 0.0;
+                    for (i, (id, h)) in col_items.iter().enumerate() {
+                        let mut hh = (h * k).floor();
+                        if !last && i + 1 == col_items.len() {
+                            hh = (band - gaps - used).max(20.0); // end flush with the band
+                        }
+                        used += hh;
+                        if let Some(mut c) = cell_of(id, cw) {
+                            c.h = hh;
+                            cells.push(c);
+                        }
+                    }
+                    lens.push(col_items.len());
+                }
+                rows.push(GridRow { h: band.max(0.0), cells, columns: lens });
+            }
+        }
+        Layout::List => {
+            for id in list {
+                if let Some(c) = cell_of(id, w) {
+                    rows.push(GridRow { h: LIST_ROW_H, cells: vec![c], columns: Vec::new() });
+                }
             }
         }
     }
@@ -142,7 +224,7 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
     GridModel { rows, keys, pos, layout: s.layout }
 }
 
-fn cells_w(cells: &[Cell]) -> f32 {
+fn cells_w(cells: &[Slot]) -> f32 {
     cells.iter().map(|c| c.w).sum()
 }
 
@@ -152,7 +234,11 @@ pub fn model(s: &State, list: &Rc<Vec<String>>, width: f32) -> Rc<GridModel> {
     let c = s.cache.borrow_mut();
     if c.grid_key != Some(key) || c.grid.is_none() {
         drop(c);
+        let t = std::time::Instant::now();
         let m = Rc::new(build(s, list, width));
+        if std::env::var_os("KEPT_TIMING").is_some() {
+            eprintln!("kept: layout {} rows in {:?}", m.rows.len(), t.elapsed());
+        }
         let mut c = s.cache.borrow_mut();
         c.grid = Some(m.clone());
         c.grid_key = Some(key);
@@ -182,7 +268,8 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
     }
     let m = model(s, list, content_w);
     let labels = s.settings.show_names;
-    let est = m.rows.first().map(|r| r.h).unwrap_or(s.thumb) + th::GAP + if labels { LABEL_H } else { 0.0 };
+    let labels = labels && !matches!(s.layout, Layout::List);
+    let est = m.rows.first().map(|r| r.h).unwrap_or(s.thumb) + if s.layout == Layout::List { 2.0 } else { th::GAP } + if labels { LABEL_H } else { 0.0 };
     let km = m.clone();
     let bm = m.clone();
     let rows = col()
@@ -202,6 +289,9 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
                 None => el(),
             },
         );
+    if s.layout == Layout::List {
+        area = area.child(list_header(s));
+    }
     area.child(
         col()
             .key("grid-scroll")
@@ -229,11 +319,154 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
 }
 
 fn grid_row(s: &State, r: &GridRow, layout: Layout, labels: bool) -> El {
+    let cells: Vec<Cell> = {
+        let lib = s.store.lock();
+        r.cells.iter().filter_map(|sl| make_cell(&lib, sl)).collect()
+    };
+    match layout {
+        Layout::List => return cells.first().map(|c| list_row(s, c)).unwrap_or_else(el),
+        Layout::Masonry => {
+            let mut out = row().w_full().gap(th::GAP).pb(th::GAP).items_start();
+            let mut i = 0;
+            for &n in &r.columns {
+                let mut column = col().gap(th::GAP);
+                for c in cells.iter().skip(i).take(n) {
+                    column = column.child(tile(s, c, c.h, layout, labels));
+                }
+                i += n;
+                out = out.child(column);
+            }
+            return out;
+        }
+        _ => {}
+    }
     let mut out = row().w_full().gap(th::GAP).pb(th::GAP);
-    for c in &r.cells {
+    for c in &cells {
         out = out.child(tile(s, c, r.h, layout, labels));
     }
     out
+}
+
+/// One line of the list view: preview, name, type, size, rating, tags and date.
+fn list_row(s: &State, c: &Cell) -> El {
+    let selected = s.selection.iter().any(|x| x == &c.id);
+    let img = c.image.as_ref().and_then(|p| s.image(p, 96));
+    let thumb = el().size(44.0, 44.0).radius(7.0).clip_rounded(7.0).fill(th::tile_bg()).center();
+    let thumb = match (c.kind, img) {
+        (_, Some(img)) => thumb.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill)),
+        (k, None) => thumb.child(icon(
+            match k {
+                Kind::Note => &ic::NOTE,
+                Kind::Link => &ic::LINK,
+                Kind::Video => &ic::FILM,
+                Kind::Audio => &ic::AUDIO,
+                Kind::Image => &ic::IMAGE,
+                Kind::File => &ic::FILE,
+            },
+            18.0,
+        )
+        .color(th::faint())),
+    };
+    let kind = if c.ext.is_empty() { c.kind.label().to_string() } else { c.ext.to_uppercase() };
+    let dims = if c.dims.0 > 0 { format!("{} × {}", c.dims.0, c.dims.1) } else if c.duration > 0.0 { fmt_duration(c.duration) } else { String::new() };
+    let size = if c.size > 0 { crate::library::human_size(c.size) } else { String::new() };
+    let stars = if c.rating > 0 { "\u{2605}".repeat(c.rating as usize) } else { String::new() };
+    let id = c.id.clone();
+    let (id1, id2, id3) = (id.clone(), id.clone(), id.clone());
+    let cell = |t: String, w: f32| text(t).font(th::SMALL).color(th::muted()).w(w).single_line().truncate();
+    row()
+        .key(format!("tile-{}", c.id))
+        .w_full()
+        .h(LIST_ROW_H)
+        .mb(2.0)
+        .px(8.0)
+        .gap(14.0)
+        .radius(10.0)
+        .items_center()
+        .role("button")
+        .label(c.name.clone())
+        .cursor(Cursor::Pointer)
+        .fill(if selected { th::active() } else { Color::TRANSPARENT })
+        .hover_fill(if selected { th::active() } else { th::hover() })
+        .child(thumb)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .children(c.liked.then(|| icon(&ic::HEART_FILLED, 11.0).color(th::like())))
+                        .child(text(c.name.clone()).font(th::BODY_M).color(th::text()).single_line().truncate().shrink())
+                        .children((c.comments > 0).then(|| icon(&ic::COMMENT, 11.0).color(th::faint()))),
+                )
+                .children({
+                    let sub = if c.tags.is_empty() { c.site.clone() } else { c.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ") };
+                    (!sub.is_empty()).then(|| text(sub).font(th::SMALL).color(th::faint()).single_line().truncate())
+                }),
+        )
+        .child(cell(kind, 64.0))
+        .child(cell(dims, 96.0))
+        .child(cell(size, 72.0))
+        .child(text(stars).font(th::SMALL).color(th::accent()).w(70.0).single_line())
+        .child(cell(crate::library::short_date(c.added), 84.0))
+        .on_press(move |s: &mut State, tx: &mut Tx| actions::click_item(s, &id1, tx.mods()))
+        .on_double_press(move |s: &mut State| actions::open_quick(s, &id2))
+        .on_secondary_press(move |s: &mut State, p: PointerPress, tx: &mut Tx| {
+            if !s.selection.contains(&id3) {
+                s.select_only(&id3);
+            }
+            actions::item_menu(s, p, tx);
+        })
+}
+
+/// The column header over the list layout. Each label sorts by its column; pressing the
+/// active one flips the direction.
+fn list_header(s: &State) -> El {
+    use crate::filter::SortKey;
+    let head = |key: SortKey, label: &str, w: Option<f32>| {
+        let on = s.sort.key == key;
+        let arrow = if on { if s.sort.desc { " \u{2193}" } else { " \u{2191}" } } else { "" };
+        let mut e = row()
+            .key(format!("lh-{}", key.id()))
+            .h(24.0)
+            .items_center()
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .child(text(format!("{label}{arrow}")).font(th::SMALL_M).color(if on { th::text() } else { th::faint() }).single_line())
+            .on_press(move |s: &mut State| {
+                if s.sort.key == key {
+                    s.sort.desc = !s.sort.desc;
+                } else {
+                    s.sort.key = key;
+                    s.sort.desc = !matches!(key, SortKey::Name | SortKey::Kind);
+                }
+                s.save_settings();
+            });
+        e = match w {
+            Some(w) => e.w(w),
+            None => e.grow(1.0).shrink().min_w(0.0),
+        };
+        e
+    };
+    let cols = row()
+        .w_full()
+        .px(8.0)
+        .pb(4.0)
+        .gap(14.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], th::line())
+        .child(el().w(44.0))
+        .child(head(SortKey::Name, "Name", None))
+        .child(head(SortKey::Kind, "Type", Some(64.0)))
+        .child(head(SortKey::Dimensions, "Dimensions", Some(96.0)))
+        .child(head(SortKey::Size, "Size", Some(72.0)))
+        .child(head(SortKey::Rating, "Rating", Some(70.0)))
+        .child(head(SortKey::Added, "Added", Some(84.0)));
+    row().key("list-header").w_full().pl(PAD).pr(PAD + SCROLLBAR).pt(2.0).pb(4.0).child(cols)
 }
 
 fn fmt_duration(d: f64) -> String {
@@ -271,6 +504,7 @@ fn card_pill(glyph: &'static rune::Icon, tint: Color, label: &str, max_w: f32) -
 fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
     let selected = s.selection.iter().any(|x| x == &c.id);
     let fit = if layout == Layout::Grid { SurfaceFit::Fit } else { SurfaceFit::Fill };
+    let _ = h;
     let r = th::TILE_R;
     let mut body = el().key("media").w(c.w).h(h).radius(r).clip_rounded(r).fill(th::tile_bg());
     let size = bucket(c.w.max(h));
@@ -289,6 +523,7 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
             let g = match k {
                 Kind::Video => &ic::FILM,
                 Kind::Image => &ic::IMAGE,
+                Kind::Audio => &ic::AUDIO,
                 _ => &ic::FILE,
             };
             body = body.center().child(
@@ -304,14 +539,19 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
         body = body.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(r).border(1.0, th::tile_line()).inert());
     }
     let small = h < 84.0 || c.w < 84.0;
-    if c.kind == Kind::Video && !small {
+    if matches!(c.kind, Kind::Video | Kind::Audio) && !small {
         body = body.child(
             badge(row().absolute(8.0, h - 28.0))
-                .child(icon(&ic::PLAY, 8.0).color(th::white()))
+                .child(icon(if c.kind == Kind::Audio { &ic::AUDIO } else { &ic::PLAY }, if c.kind == Kind::Audio { 11.0 } else { 8.0 }).color(th::white()))
                 .children((c.duration > 0.0).then(|| text(fmt_duration(c.duration)).font(th::TINY.features("'tnum' 1")).color(th::white()))),
         );
     }
-    if c.kind == Kind::Image && (c.ext == "gif" || c.ext == "svg") && !small {
+    let format_badge = match c.kind {
+        Kind::Image => c.ext == "gif" || c.ext == "svg" || !crate::library::draws_natively(&c.ext),
+        Kind::File => c.image.is_some(),
+        _ => false,
+    };
+    if format_badge && !c.ext.is_empty() && !small {
         body = body.child(badge(row().absolute(8.0, h - 28.0)).child(text(c.ext.to_uppercase()).font(th::TINY).color(th::white())));
     }
     if c.kind == Kind::Link && c.image.is_some() && !small {

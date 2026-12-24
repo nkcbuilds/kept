@@ -7,7 +7,7 @@ use rune::{
     TextEdit, Tx,
 };
 
-use super::{ConfirmAction, Modal, QuickLook, RuleDraft, State};
+use super::{UpdateState, ConfirmAction, Modal, QuickLook, RuleDraft, State};
 use crate::filter::View;
 use crate::library::Patch;
 use crate::model::{Kind, Rule, RuleField, RuleOp};
@@ -45,9 +45,9 @@ pub fn click_item(s: &mut State, id: &str, mods: Mods) {
 pub fn open_quick(s: &mut State, id: &str) {
     let player = {
         let lib = s.store.lock();
-        lib.get(id).filter(|it| it.kind == Kind::Video).and_then(|it| lib.file_path(it)).map(|p| {
+        lib.get(id).filter(|it| matches!(it.kind, Kind::Video | Kind::Audio)).and_then(|it| lib.file_path(it).map(|p| (p, it.kind))).map(|(p, kind)| {
             let pl = rune::Player::new(rune::MediaSource::from(p));
-            pl.set_looping(true);
+            pl.set_looping(kind == Kind::Video);
             pl.play();
             if let Some(w) = s.waker.clone() {
                 pl.set_waker(w);
@@ -55,7 +55,7 @@ pub fn open_quick(s: &mut State, id: &str) {
             pl
         })
     };
-    s.quick = Some(QuickLook { id: id.to_string(), player });
+    s.quick = Some(QuickLook::new(id.to_string(), player));
     if !s.selection.iter().any(|x| x == id) {
         s.select_only(id);
     }
@@ -126,7 +126,9 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !m.cmd && !m.ctrl && !m.alt;
     match &k.key {
         Key::Escape => {
-            if s.quick.is_some() {
+            if let Some(q) = s.quick.as_mut().filter(|q| q.draft.is_some()) {
+                q.draft = None;
+            } else if s.quick.is_some() {
                 close_quick(s);
             } else if s.modal.is_some() {
                 s.modal = None;
@@ -141,6 +143,13 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         _ if s.modal.is_some() => false,
+        Key::Text(t) if plain && s.quick.is_some() && (t == "c" || t == "C") => {
+            if let Some(q) = s.quick.as_mut() {
+                q.comments = !q.comments;
+                q.draft = None;
+            }
+            true
+        }
         Key::Left if s.quick.is_some() => {
             step_quick(s, -1);
             true
@@ -458,6 +467,23 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
         .submenu("Rate", rate)
         .submenu("Add to collection", folders_menu(s))
         .item(PopupItem::new("tag", "Add tags…"));
+    if n > 1 {
+        menu = menu.item(PopupItem::new("rename", format!("Rename {n} items…")));
+    }
+    if n == 1 && !first.dhash.is_empty() && first.dhash != "-" {
+        menu = menu.item(PopupItem::new("similar", "Find similar"));
+    }
+    if n == 1 && first.thumb.is_some() && first.kind != Kind::Note {
+        menu = menu.item(PopupItem::new("comment", if first.annotations.is_empty() { "Add a comment…".to_string() } else { format!("Comments ({})", first.annotations.len()) }));
+    }
+    let item_plugins: Vec<_> = s.plugins.iter().filter(|p| p.scope == crate::plugins::Scope::Items).cloned().collect();
+    if !item_plugins.is_empty() {
+        let mut pm = PopupMenu::new();
+        for p in &item_plugins {
+            pm = pm.item(PopupItem::new(format!("plugin:{}", p.id), p.name.clone()));
+        }
+        menu = menu.submenu("Plugins", pm);
+    }
     if let View::Folder(f) = &s.view {
         let fname = s.store.lock().folder(f).map(|f| f.name.clone()).unwrap_or_default();
         menu = menu.item(PopupItem::new("unfile", format!("Remove from \u{201c}{fname}\u{201d}")));
@@ -491,6 +517,24 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
             "tag" => {
                 s.show_inspector = true;
                 tx.focus("ins-tag", true);
+            }
+            "rename" => s.modal = Some(Modal::BatchRename { pattern: TextEdit::new("{name}") }),
+            "similar" => {
+                if let Some(id) = s.selection.first().cloned() {
+                    find_similar(s, &id);
+                }
+            }
+            "comment" => {
+                if let Some(id) = s.selection.first().cloned() {
+                    open_quick(s, &id);
+                    if let Some(q) = s.quick.as_mut() {
+                        q.comments = true;
+                    }
+                }
+            }
+            p if p.starts_with("plugin:") => {
+                let id = p["plugin:".len()..].to_string();
+                run_plugin(s, &id, tx);
             }
             "unfile" => {
                 if let View::Folder(f) = s.view.clone() {
@@ -554,7 +598,12 @@ pub fn add_menu(s: &mut State, anchor: &str, tx: &mut Tx) {
     let menu = PopupMenu::new()
         .item(PopupItem::new("files", "Import files…"))
         .item(PopupItem::new("folder", "Import a folder…"))
+        .item(PopupItem::new("tree", "Import a folder as collections…"))
+        .item(PopupItem::new("eagle", "Import an Eagle library…"))
         .item(PopupItem::new("paste", "Paste from clipboard"))
+        .separator()
+        .item(keys(PopupItem::new("snip", "Capture an area"), SHORTCUT_AREA))
+        .item(keys(PopupItem::new("screen", "Capture the screen"), SHORTCUT_SCREEN))
         .separator()
         .item(PopupItem::new("link", "Add a link…"))
         .item(PopupItem::new("note", "New note…"))
@@ -564,6 +613,10 @@ pub fn add_menu(s: &mut State, anchor: &str, tx: &mut Tx) {
     tx.popup_menu(menu, anchor, |s: &mut State, pick, tx| match pick {
         Some("files") => import_dialog(s, tx),
         Some("folder") => import_folder_dialog(s, tx),
+        Some("tree") => import_tree_dialog(s, tx),
+        Some("eagle") => import_eagle_dialog(s, tx),
+        Some("snip") => capture_area(s, tx),
+        Some("screen") => capture_screen(s, tx),
         Some("paste") => tx.read_clipboard(|s: &mut State, c, tx| s.paste(c, tx)),
         Some("link") => open_add_link(s),
         Some("note") => open_note(s),
@@ -676,6 +729,25 @@ pub fn confirm(s: &mut State, action: ConfirmAction, tx: &mut Tx) {
 pub fn submit_modal(s: &mut State, tx: &mut Tx) {
     let Some(modal) = s.modal.take() else { return };
     match modal {
+        Modal::BatchRename { pattern } => {
+            let pat = pattern.text.trim().to_string();
+            if pat.is_empty() {
+                s.modal = Some(Modal::BatchRename { pattern });
+                return;
+            }
+            let ids = s.selection.clone();
+            let n = ids.len();
+            s.store.edit(|lib| {
+                for (i, id) in ids.iter().enumerate() {
+                    let old = lib.get(id).map(|it| it.name.clone()).unwrap_or_default();
+                    let name = rename_pattern(&pat, &old, i + 1, n);
+                    lib.update(id, &Patch { name: Some(name), ..Default::default() });
+                }
+            });
+            s.ins.id = Some(String::new());
+            s.load_inspector();
+            s.toast(if n == 1 { "Renamed 1 item".to_string() } else { format!("Renamed {n} items") }, tx);
+        }
         Modal::AddLink { url, name, desc } => {
             let mut u = url.text.trim().to_string();
             if u.is_empty() {
@@ -798,4 +870,323 @@ pub fn choose_library(_s: &mut State, tx: &mut Tx) {
             switch_library(s, dir, tx);
         }
     });
+}
+
+// Eagle-style extras -----------------------------------------------------------------------------
+
+pub const SHORTCUT_AREA: &str = "ctrl+alt+a";
+pub const SHORTCUT_SCREEN: &str = "ctrl+alt+s";
+pub const SHORTCUT_CLIPBOARD: &str = "ctrl+alt+v";
+pub const SHORTCUT_SHOW: &str = "ctrl+alt+k";
+
+fn keys(item: PopupItem, accel: &str) -> PopupItem {
+    match accel.parse::<rune::Shortcut>() {
+        Ok(k) => item.key_equivalent(k),
+        Err(_) => item,
+    }
+}
+
+/// `{name}` the old name, `{n}` the position (padded to the count's width), `{date}` today.
+pub fn rename_pattern(pat: &str, old: &str, i: usize, n: usize) -> String {
+    let width = n.to_string().len();
+    let out = pat
+        .replace("{name}", old)
+        .replace("{n}", &format!("{i:0width$}"))
+        .replace("{date}", &crate::library::short_date(crate::library::now_ms()));
+    // A pattern without a number would give every item the same name.
+    if n > 1 && !pat.contains("{n}") && !pat.contains("{name}") { format!("{out} {i:0width$}") } else { out }
+}
+
+pub fn find_similar(s: &mut State, id: &str) {
+    s.set_view(View::Similar(id.to_string()));
+    s.select_only(id);
+}
+
+pub fn run_plugin(s: &mut State, plugin_id: &str, tx: &mut Tx) {
+    let Some(p) = s.plugins.iter().find(|p| p.id == plugin_id).cloned() else { return };
+    let ids = if p.scope == crate::plugins::Scope::Items { s.selection.clone() } else { Vec::new() };
+    let store = s.store.clone();
+    let handle = s.handle.clone();
+    s.toast(format!("Running \u{201c}{}\u{201d}…", p.name), tx);
+    std::thread::spawn(move || {
+        let r = crate::plugins::run(&p, &store, &ids);
+        if let Some(h) = handle {
+            h.update(move |s: &mut State, tx| match r {
+                Ok(Some(msg)) => s.toast(msg, tx),
+                Ok(None) => s.toast(format!("\u{201c}{}\u{201d} finished", p.name), tx),
+                Err(e) => s.toast(e, tx),
+            });
+        }
+    });
+}
+
+fn background_import(s: &mut State, label: &str, job: impl FnOnce(&crate::library::Store, &dyn Fn(String)) -> String + Send + 'static) {
+    let store = s.store.clone();
+    let Some(h) = s.handle.clone() else { return };
+    let label = label.to_string();
+    let h2 = h.clone();
+    h.update(move |s: &mut State, tx| s.toast(label, tx));
+    std::thread::spawn(move || {
+        let h3 = h2.clone();
+        let progress = move |msg: String| h3.update(move |s: &mut State, tx| s.toast(msg, tx));
+        let done = job(&store, &progress);
+        store.save_now();
+        h2.update(move |s: &mut State, tx| s.toast(done, tx));
+    });
+}
+
+pub fn import_tree_dialog(_s: &mut State, tx: &mut Tx) {
+    let options = FileDialogOptions { title: "Import a folder as collections".into(), allow_directories: true, ..Default::default() };
+    tx.open_files(options, |s: &mut State, r, _| {
+        let Ok(Some(mut dirs)) = r else { return };
+        let Some(dir) = dirs.pop().filter(|d| d.is_dir()) else { return };
+        let base = s.add_opts("import");
+        background_import(s, "Importing the folder and its subfolders…", move |store, progress| {
+            let mut last = std::time::Instant::now();
+            let r = crate::import::import_folder_tree(store, &dir, &base, |n, t| {
+                if last.elapsed().as_secs() >= 3 && n < t {
+                    last = std::time::Instant::now();
+                    progress(format!("Importing… {n} of {t}"));
+                }
+            });
+            r.summary()
+        });
+    });
+}
+
+pub fn import_eagle_dialog(_s: &mut State, tx: &mut Tx) {
+    let options = FileDialogOptions { title: "Choose an Eagle library (the .library folder)".into(), allow_directories: true, ..Default::default() };
+    tx.open_files(options, |s: &mut State, r, tx| {
+        let Ok(Some(mut dirs)) = r else { return };
+        let Some(dir) = dirs.pop() else { return };
+        let dir = if dir.is_file() { dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir) } else { dir };
+        if !crate::import::is_eagle_library(&dir) {
+            s.toast("That folder isn't an Eagle library. Pick the folder ending in .library.", tx);
+            return;
+        }
+        background_import(s, "Importing your Eagle library…", move |store, progress| {
+            let mut last = std::time::Instant::now();
+            match crate::import::import_eagle(store, &dir, |n, t| {
+                if last.elapsed().as_secs() >= 3 && n < t {
+                    last = std::time::Instant::now();
+                    progress(format!("Importing from Eagle… {n} of {t}"));
+                }
+            }) {
+                Ok(r) => r.summary(),
+                Err(e) => e,
+            }
+        });
+    });
+}
+
+/// Save a picture Kept captured or found on the clipboard, into the open collection.
+fn save_picture(s: &mut State, img: image::RgbaImage, name: &str, origin: &str, tx: &mut Tx) {
+    let mut png = Vec::new();
+    if image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_err() {
+        return;
+    }
+    let mut opts = s.add_opts(origin);
+    opts.allow_duplicate = true;
+    let fname = format!("{name} {}.png", crate::library::short_date(crate::library::now_ms()));
+    if let Ok(id) = s.store.edit(|lib| lib.add_bytes(&png, Some(&fname), Some("image/png"), &opts)) {
+        s.store.process(&id);
+        s.select_only(&id);
+        s.toast(format!("Saved {}", name.to_lowercase()), tx);
+    }
+}
+
+pub fn capture_screen(s: &mut State, tx: &mut Tx) {
+    if std::env::var_os("KEPT_DEBUG").is_some() {
+        eprintln!("kept: capture the screen");
+    }
+    #[cfg(windows)]
+    {
+        // Let a menu or the window get out of the way first.
+        let Some(h) = s.handle.clone() else { return };
+        let _ = tx;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let img = crate::wincapture::capture_screen();
+            h.update(move |s: &mut State, tx| match img {
+                Some(img) => save_picture(s, img, "Screenshot", "capture", tx),
+                None => s.toast("Couldn't capture the screen", tx),
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    s.toast("Screen capture needs Windows", tx);
+}
+
+/// Windows' snipping overlay; whatever is snipped in the next two minutes is saved.
+pub fn capture_area(s: &mut State, tx: &mut Tx) {
+    #[cfg(windows)]
+    {
+        let Some(h) = s.handle.clone() else { return };
+        let before = crate::wincapture::clipboard_sequence();
+        if !crate::wincapture::start_area_snip() {
+            s.toast("Couldn't open the snipping overlay", tx);
+            return;
+        }
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if crate::wincapture::clipboard_sequence() != before {
+                    // Give the snipping tool a moment to finish writing every format.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(img) = crate::wincapture::clipboard_image() {
+                        h.update(move |s: &mut State, tx| save_picture(s, img, "Capture", "capture", tx));
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    s.toast("Area capture needs Windows", tx);
+}
+
+pub fn save_clipboard(s: &mut State, tx: &mut Tx) {
+    #[cfg(windows)]
+    if let Some(img) = crate::wincapture::clipboard_image() {
+        save_picture(s, img, "Clipboard image", "paste", tx);
+        return;
+    }
+    tx.read_clipboard(|s: &mut State, c, tx| s.paste(c, tx));
+}
+
+/// Register Kept's system-wide shortcuts. They work while the window is closed to the tray.
+pub fn register_shortcuts(s: &mut State, h: &rune::AppHandle<State>) {
+    unregister_shortcuts(s, h);
+    let mut failed = Vec::new();
+    let mut reg = |accel: &str, f: fn(&mut State, &mut Tx)| match accel.parse::<rune::Shortcut>() {
+        Ok(k) => match h.register_shortcut(k, f) {
+            Ok(id) => s.shortcut_ids.push(id),
+            Err(_) => failed.push(accel.to_string()),
+        },
+        Err(_) => failed.push(accel.to_string()),
+    };
+    reg(SHORTCUT_AREA, capture_area);
+    reg(SHORTCUT_SCREEN, capture_screen);
+    reg(SHORTCUT_CLIPBOARD, save_clipboard);
+    reg(SHORTCUT_SHOW, |s, tx| {
+        if let Some(h) = s.handle.clone() {
+            match tx.activation_token() {
+                Some(t) => h.activate(t),
+                None => h.open(),
+            }
+        }
+    });
+    if !failed.is_empty() {
+        eprintln!("kept: shortcuts already taken by another app: {}", failed.join(", "));
+    }
+    if std::env::var_os("KEPT_DEBUG").is_some() {
+        eprintln!("kept: {} global shortcuts registered", s.shortcut_ids.len());
+    }
+}
+
+pub fn unregister_shortcuts(s: &mut State, h: &rune::AppHandle<State>) {
+    for id in s.shortcut_ids.drain(..) {
+        let _ = h.unregister_shortcut(id);
+    }
+}
+
+/// Once a day, quietly look for a new release.
+pub fn maybe_check_updates(s: &mut State) {
+    let day = 24 * 3600 * 1000;
+    if !s.settings.check_updates || crate::library::now_ms() - s.settings.last_update_check < day {
+        return;
+    }
+    check_updates(s, false);
+}
+
+pub fn check_updates(s: &mut State, tell: bool) {
+    let Some(h) = s.handle.clone() else { return };
+    s.update = UpdateState::Checking;
+    s.settings.last_update_check = crate::library::now_ms();
+    s.save_settings();
+    std::thread::spawn(move || {
+        let r = crate::install::check();
+        h.update(move |s: &mut State, tx| {
+            s.update = match r {
+                Ok(Some(rel)) => {
+                    s.toast(format!("Kept {} is available: Settings › About", rel.version), tx);
+                    UpdateState::Available(rel)
+                }
+                Ok(None) => {
+                    if tell {
+                        s.toast("Kept is up to date", tx);
+                    }
+                    UpdateState::UpToDate
+                }
+                Err(e) => UpdateState::Failed(e),
+            };
+        });
+    });
+}
+
+pub fn install_update(s: &mut State) {
+    let UpdateState::Available(rel) = s.update.clone() else { return };
+    let Some(h) = s.handle.clone() else { return };
+    s.update = UpdateState::Installing;
+    std::thread::spawn(move || {
+        let r = crate::install::apply(&rel);
+        h.update(move |s: &mut State, _| {
+            s.update = match r {
+                Ok(()) => UpdateState::Ready(rel.version.clone()),
+                Err(e) => UpdateState::Failed(e),
+            };
+        });
+    });
+}
+
+pub fn add_comment(s: &mut State, tx: &mut Tx) {
+    let Some(q) = s.quick.as_mut() else { return };
+    let body = q.note.text.trim().to_string();
+    if body.is_empty() {
+        return;
+    }
+    let id = q.id.clone();
+    let area = q.draft.take().unwrap_or([0.0; 4]);
+    q.note.clear();
+    let a = crate::model::Annotation {
+        id: crate::library::new_id(),
+        x: area[0],
+        y: area[1],
+        w: area[2],
+        h: area[3],
+        text: body,
+        added: crate::library::now_ms(),
+    };
+    s.store.edit(|lib| {
+        if let Some(it) = lib.get_mut(&id) {
+            it.annotations.push(a);
+            it.modified = crate::library::now_ms();
+        }
+    });
+    let _ = tx;
+}
+
+pub fn delete_comment(s: &mut State, comment: &str) {
+    let Some(id) = s.quick.as_ref().map(|q| q.id.clone()) else { return };
+    s.store.edit(|lib| {
+        if let Some(it) = lib.get_mut(&id) {
+            it.annotations.retain(|a| a.id != comment);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_pattern;
+
+    #[test]
+    fn rename_patterns() {
+        // Numbers count from 1 and are padded to the widest.
+        assert_eq!(rename_pattern("Moodboard {n}", "a", 1, 3), "Moodboard 1");
+        assert_eq!(rename_pattern("{name} {n}", "shot", 9, 12), "shot 09");
+        assert_eq!(rename_pattern("{name}-final", "logo", 1, 1), "logo-final");
+        // A fixed name for many items still gets numbered.
+        assert_eq!(rename_pattern("Ref", "x", 2, 5), "Ref 2");
+    }
 }

@@ -553,6 +553,7 @@
       <div class="sheet-head">
         <span class="t">Save images</span><span class="c"></span>
         <div class="seg">${[0, 160, 400, 800].map((v) => `<button data-min="${v}">${v ? `${v}px+` : 'All'}</button>`).join('')}</div>
+        <button class="ghost more" title="Scroll the page to load more images (boards, feeds, search results)">Load more</button>
         <button class="ghost all">Select all</button>
         <button class="x" title="Close (Esc)">${ICON.close}</button>
       </div>
@@ -586,7 +587,37 @@
     };
 
     let images = [];
+    let min = 0;
     const picked = new Set();
+    // Everything seen so far, kept across scrolling: feeds like Pinterest drop images that
+    // scroll out of view.
+    const seen = new Map();
+    const collect = () => {
+      let added = 0;
+      for (const im of pageImages(0)) {
+        // An image still loading has no size yet; pick it up on a later pass instead of
+        // filing it as 0 × 0, which a size filter would then hide for good.
+        if (!im.w && !im.h) continue;
+        if (!seen.has(im.src)) {
+          seen.set(im.src, im);
+          added++;
+        }
+      }
+      return added;
+    };
+    const addCell = (im) => {
+      const cell = h('div', 'cell', `<img alt="" loading="lazy"><span class="tick">${ICON.check}</span><span class="dims">${im.w ? `${im.w} × ${im.h}` : ''}</span>`);
+      cell.querySelector('img').src = im.src;
+      cell.classList.toggle('on', picked.has(im));
+      cell.addEventListener('click', () => {
+        if (picked.has(im)) picked.delete(im);
+        else picked.add(im);
+        cell.classList.toggle('on', picked.has(im));
+        refresh();
+      });
+      grid.appendChild(cell);
+    };
+    const big = (im) => im.w >= min || im.h >= min;
     const refresh = () => {
       $('.c').textContent = `${images.length} found`;
       status.textContent = picked.size ? `${picked.size} selected` : 'Click images to select them';
@@ -594,30 +625,59 @@
       go.textContent = picked.size ? `Save ${picked.size} image${picked.size === 1 ? '' : 's'}` : 'Save';
       all.textContent = picked.size === images.length && images.length ? 'Select none' : 'Select all';
     };
-    const render = (min) => {
+    const render = (m) => {
+      min = m;
       for (const b of sheet.querySelectorAll('.seg button')) b.classList.toggle('on', Number(b.dataset.min) === min);
-      images = pageImages(min);
-      picked.clear();
+      collect();
+      images = [...seen.values()].filter(big);
+      for (const im of [...picked]) if (!big(im)) picked.delete(im);
       grid.replaceChildren();
-      for (const im of images) {
-        const cell = h('div', 'cell', `<img alt="" loading="lazy"><span class="tick">${ICON.check}</span><span class="dims">${im.w ? `${im.w} × ${im.h}` : ''}</span>`);
-        cell.querySelector('img').src = im.src;
-        cell.addEventListener('click', () => {
-          if (picked.has(im)) picked.delete(im);
-          else picked.add(im);
-          cell.classList.toggle('on', picked.has(im));
-          refresh();
-        });
-        grid.appendChild(cell);
-      }
+      for (const im of images) addCell(im);
       if (!images.length) grid.appendChild(h('div', 'empty', 'No images this size on the page.'));
       refresh();
+    };
+    // Load more: scroll the page underneath, picking up what each screen loads, until nothing
+    // new turns up for a few screens, then go back to where the page was.
+    const more = $('.more');
+    let scrolling = null;
+    const stopScroll = () => {
+      if (!scrolling) return;
+      clearInterval(scrolling.timer);
+      window.scrollTo(scrolling.x, scrolling.y);
+      scrolling = null;
+      more.textContent = 'Load more';
+      more.classList.remove('on');
+    };
+    more.onclick = () => {
+      if (scrolling) return stopScroll();
+      scrolling = { x: window.scrollX, y: window.scrollY, idle: 0, timer: 0 };
+      more.textContent = 'Stop';
+      more.classList.add('on');
+      scrolling.timer = setInterval(() => {
+        if (!panel) return stopScroll();
+        const before = document.scrollingElement ? document.scrollingElement.scrollTop : window.scrollY;
+        window.scrollBy(0, Math.round(window.innerHeight * 0.85));
+        const moved = (document.scrollingElement ? document.scrollingElement.scrollTop : window.scrollY) !== before;
+        const added = collect();
+        if (added) {
+          const fresh = [...seen.values()].filter((im) => big(im) && !images.includes(im));
+          if (!images.length) grid.replaceChildren();
+          for (const im of fresh) {
+            images.push(im);
+            addCell(im);
+          }
+          refresh();
+        }
+        scrolling.idle = added ? 0 : scrolling.idle + 1;
+        if (scrolling.idle >= (moved ? 6 : 3) || images.length >= 2000) stopScroll();
+      }, 650);
     };
     const sizes = [0, 160, 400, 800];
     const start = sizes.includes(opts.minBatchSize) ? opts.minBatchSize : 160;
     for (const b of sheet.querySelectorAll('.seg button')) {
       b.onclick = () => {
         const v = Number(b.dataset.min);
+        picked.clear();
         chrome.storage.sync.set({ minBatchSize: v });
         render(v);
       };
@@ -653,6 +713,8 @@
   }
   function closeBatch() {
     closeMenu();
+    const stop = panel && panel.querySelector('.more.on');
+    if (stop) stop.click();
     if (panel) panel.remove();
     panel = null;
     window.removeEventListener('keydown', escBatch, true);

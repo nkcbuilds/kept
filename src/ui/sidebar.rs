@@ -132,6 +132,13 @@ pub fn sidebar(s: &State, cx: &mut Cx<State>, counts: &Counts) -> El {
     list = list
         .child(nav_row(s, "smart-untagged", lens(), "Untagged", Some(counts.untagged), View::Untagged))
         .child(nav_row(s, "smart-recent", lens(), "Added This Week", Some(counts.recent), View::Recent));
+    if counts.duplicates > 0 || s.view == View::Duplicates {
+        list = list.child(nav_row(s, "smart-dupes", glyph(&ic::DUPLICATE, th::muted()), "Duplicates", Some(counts.duplicates), View::Duplicates));
+    }
+    if let View::Similar(id) = &s.view {
+        let name = lib.get(id).map(|it| it.name.clone()).unwrap_or_default();
+        list = list.child(nav_row(s, "smart-similar", glyph(&ic::SIMILAR, th::muted()), &format!("Like \u{201c}{name}\u{201d}"), None, s.view.clone()));
+    }
     for sf in &lib.data.smart_folders {
         let id = sf.id.clone();
         let menu_id = sf.id.clone();

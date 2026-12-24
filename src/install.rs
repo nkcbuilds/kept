@@ -1,0 +1,286 @@
+//! Installing, uninstalling and updating Kept, per user and without admin rights.
+//!
+//! `kept install` copies Kept (with its browser extension and plugins) into
+//! `%LOCALAPPDATA%\Programs\Kept`, adds it to the Start menu and to Settings › Apps, and starts
+//! the installed copy. `kept uninstall` takes all of that away again; libraries are never
+//! touched. Updates come from the GitHub releases of the Kept repository: a release's
+//! `Kept-<version>-windows-x64.zip` replaces the installed files, and the next start runs it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const REPO: &str = "nkcbuilds/kept";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kept";
+
+pub fn install_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Programs").join("Kept")
+}
+
+fn start_menu_link() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join(r"Microsoft\Windows\Start Menu\Programs\Kept.lnk")
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default()
+}
+
+/// Whether this copy of Kept is the installed one.
+pub fn is_installed_copy() -> bool {
+    let a = std::fs::canonicalize(exe_dir()).ok();
+    let b = std::fs::canonicalize(install_dir()).ok();
+    a.is_some() && a == b
+}
+
+/// Copy `src` (a file or folder) to `dst`, replacing what's there.
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+/// Install from the folder this exe runs in (an unzipped release or a build).
+pub fn install() -> Result<PathBuf, String> {
+    let from = exe_dir();
+    let to = install_dir();
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !is_installed_copy() {
+        // A running installed copy can't be overwritten, but it can be moved aside.
+        let target = to.join("kept.exe");
+        if target.exists() {
+            let _ = std::fs::remove_file(to.join("kept.old.exe"));
+            let _ = std::fs::rename(&target, to.join("kept.old.exe"));
+        }
+        std::fs::copy(&exe, &target).map_err(|e| format!("couldn't copy kept.exe: {e}"))?;
+        for extra in ["extension", "plugins", "README.md", "LICENSE"] {
+            let src = from.join(extra);
+            if src.exists() {
+                let dst = to.join(extra);
+                if src.is_dir() {
+                    let _ = std::fs::remove_dir_all(&dst);
+                }
+                copy_tree(&src, &dst).map_err(|e| format!("couldn't copy {extra}: {e}"))?;
+            }
+        }
+    }
+    let target = to.join("kept.exe");
+    shortcut(&start_menu_link(), &target)?;
+    register_uninstall(&target)?;
+    Ok(target)
+}
+
+/// A Start menu shortcut, made by Windows Script Host so Kept needs no COM code of its own.
+fn shortcut(link: &Path, target: &Path) -> Result<(), String> {
+    if let Some(p) = link.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='Kept, your visual library';$s.Save()",
+        q(link),
+        q(target),
+        q(target.parent().unwrap_or(Path::new("."))),
+    );
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    hide(&mut c);
+    let ok = c.status().map(|s| s.success()).unwrap_or(false);
+    if ok { Ok(()) } else { Err("couldn't add Kept to the Start menu".into()) }
+}
+
+fn register_uninstall(exe: &Path) -> Result<(), String> {
+    let key = windows_registry::CURRENT_USER.create(UNINSTALL_KEY).map_err(|e| e.to_string())?;
+    let exe_s = exe.to_string_lossy().to_string();
+    let dir = exe.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let size_kb = std::fs::metadata(exe).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
+    let set = |k: &str, v: &str| key.set_string(k, v).map_err(|e| e.to_string());
+    set("DisplayName", "Kept")?;
+    set("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+    set("Publisher", "Kept")?;
+    set("DisplayIcon", &format!("{exe_s},0"))?;
+    set("InstallLocation", &dir)?;
+    set("UninstallString", &format!("\"{exe_s}\" uninstall"))?;
+    set("QuietUninstallString", &format!("\"{exe_s}\" uninstall --quiet"))?;
+    set("URLInfoAbout", &format!("https://github.com/{REPO}"))?;
+    key.set_u32("NoModify", 1).map_err(|e| e.to_string())?;
+    key.set_u32("NoRepair", 1).map_err(|e| e.to_string())?;
+    key.set_u32("EstimatedSize", size_kb).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remove the Start menu entry, the Apps entry, starting with Windows, and the installed files
+/// (after this process exits). Libraries and settings stay.
+pub fn uninstall() -> Result<(), String> {
+    let _ = std::fs::remove_file(start_menu_link());
+    let _ = windows_registry::CURRENT_USER.remove_tree(UNINSTALL_KEY);
+    let _ = crate::tray::set_starts_with_windows(false);
+    let dir = install_dir();
+    if dir.exists() {
+        // The running exe can't delete itself: a hidden shell waits for it to exit.
+        shell_later(&format!("rmdir /s /q \"{}\"", dir.display())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Clear what an update left behind.
+pub fn cleanup_after_update() {
+    let _ = std::fs::remove_file(exe_dir().join("kept.old.exe"));
+}
+
+/// Run a cmd line a couple of seconds from now, in a hidden shell, once this process has
+/// exited (it holds the single-instance lock and its own exe open). The line goes to cmd
+/// as is: Rust's argument quoting would turn its quotes into \" and break the paths.
+fn shell_later(line: &str) -> std::io::Result<std::process::Child> {
+    let mut c = Command::new("cmd");
+    let line = format!("/C ping -n 3 127.0.0.1 >nul & {line}");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(line);
+    }
+    #[cfg(not(windows))]
+    c.arg(line);
+    hide(&mut c);
+    c.spawn()
+}
+
+fn hide(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
+// Updates -------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub version: String,
+    pub notes: String,
+    pub url: String,
+    pub asset: Option<String>,
+}
+
+fn parse_version(v: &str) -> Vec<u64> {
+    let mut n: Vec<u64> = v.trim().trim_start_matches(['v', 'V']).split(['.', '-', '+']).take(3).map(|p| p.parse().unwrap_or(0)).collect();
+    n.resize(3, 0); // "0.4" is "0.4.0"
+    n
+}
+
+pub fn newer(a: &str, b: &str) -> bool {
+    parse_version(a) > parse_version(b)
+}
+
+/// The latest release on GitHub, when it's newer than this build.
+pub fn check() -> Result<Option<Release>, String> {
+    // KEPT_UPDATE_FEED points at another release feed in GitHub's format, for testing.
+    let feed = std::env::var("KEPT_UPDATE_FEED").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
+    let r = ureq::get(&feed)
+        .set("User-Agent", "Kept-Updater")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(15))
+        .call();
+    let v: serde_json::Value = match r {
+        Ok(resp) => resp.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(404, _)) => return Ok(None), // no releases yet
+        Err(e) => return Err(format!("couldn't reach GitHub: {e}")),
+    };
+    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+    if tag.is_empty() || !newer(&tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let asset = v["assets"].as_array().into_iter().flatten().find_map(|a| {
+        let name = a["name"].as_str()?;
+        (name.ends_with(".zip") && name.to_ascii_lowercase().contains("windows")).then(|| a["browser_download_url"].as_str().map(str::to_string)).flatten()
+    });
+    Ok(Some(Release {
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        notes: v["body"].as_str().unwrap_or("").to_string(),
+        url: v["html_url"].as_str().unwrap_or("").to_string(),
+        asset,
+    }))
+}
+
+/// Download a release and put its files in place of this copy's. Kept runs the new version
+/// from its next start.
+pub fn apply(rel: &Release) -> Result<(), String> {
+    let url = rel.asset.as_deref().ok_or("This release has no Windows download.")?;
+    let resp = ureq::get(url).set("User-Agent", "Kept-Updater").timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+    let stage = std::env::temp_dir().join(format!("kept-update-{}", rel.version));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    z.extract(&stage).map_err(|e| e.to_string())?;
+    // The zip holds a `Kept` folder (or the files at its top).
+    let root = if stage.join("Kept").join("kept.exe").is_file() { stage.join("Kept") } else { stage.clone() };
+    let new_exe = root.join("kept.exe");
+    if !new_exe.is_file() {
+        return Err("The download didn't contain kept.exe.".into());
+    }
+    let here = exe_dir();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let old = here.join("kept.old.exe");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| format!("couldn't move the running Kept aside: {e}"))?;
+    if let Err(e) = std::fs::copy(&new_exe, &exe) {
+        let _ = std::fs::rename(&old, &exe);
+        return Err(format!("couldn't put the new Kept in place: {e}"));
+    }
+    for extra in ["extension", "plugins", "README.md", "LICENSE"] {
+        let src = root.join(extra);
+        if src.exists() {
+            let dst = here.join(extra);
+            if src.is_dir() {
+                let _ = std::fs::remove_dir_all(&dst);
+            }
+            let _ = copy_tree(&src, &dst);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
+    if is_installed_copy() {
+        let _ = register_uninstall(&exe);
+    }
+    Ok(())
+}
+
+/// Start the (new) Kept a moment after this one quits (a second Kept would only hand over
+/// to this one).
+pub fn relaunch() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = shell_later(&format!("start \"\" \"{}\"", exe.display()));
+    }
+}
+
+/// Start the installed copy a moment after this one quits.
+pub fn relaunch_installed() {
+    let exe = install_dir().join("kept.exe");
+    let _ = shell_later(&format!("start \"\" \"{}\"", exe.display()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn versions() {
+        assert!(newer("v0.4.0", "0.3.0"));
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(!newer("0.3", "0.3.0"));
+        assert!(!newer("v0.3.0", "0.3.0"));
+        assert!(!newer("0.2.9", "0.3.0"));
+    }
+}

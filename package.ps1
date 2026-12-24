@@ -1,6 +1,9 @@
 # Builds Kept in release mode and lays it out in dist\Kept:
-#   kept.exe, extension\ (load unpacked in Chrome or Edge) and README.md.
-# Pass -Zip to also make dist\Kept-<version>-windows.zip.
+#   kept.exe, Install Kept.cmd, extension\ (load unpacked, or submit the zip to a browser
+#   store), plugins\ and README.md.
+# Pass -Zip to also make dist\Kept-<version>-windows-x64.zip (the file Kept's updater looks for
+# on a GitHub release) and dist\Kept-extension-<version>.zip (for the Chrome Web Store and Edge
+# Add-ons).
 param([switch]$Zip)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -12,18 +15,30 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 $ErrorActionPreference = 'Stop'
 
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
 $out = Join-Path $PSScriptRoot 'dist\Kept'
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
-Copy-Item 'target\release\kept.exe' $out
+Copy-Item (Join-Path $target 'release\kept.exe') $out
 Copy-Item -Recurse 'extension' (Join-Path $out 'extension')
+Copy-Item -Recurse 'plugins' (Join-Path $out 'plugins')
 Copy-Item 'README.md' $out
+if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' $out }
+Set-Content -Path (Join-Path $out 'Install Kept.cmd') -Encoding ascii -Value @'
+@echo off
+rem Installs Kept for this Windows account (no admin needed) and starts it.
+"%~dp0kept.exe" install
+'@
 Write-Host "Packaged into $out"
 
 if ($Zip) {
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
-    $zipPath = Join-Path $PSScriptRoot "dist\Kept-$version-windows.zip"
+    $zipPath = Join-Path $PSScriptRoot "dist\Kept-$version-windows-x64.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath }
     Compress-Archive -Path $out -DestinationPath $zipPath
     Write-Host "Zipped to $zipPath"
+    $extZip = Join-Path $PSScriptRoot "dist\Kept-extension-$version.zip"
+    if (Test-Path $extZip) { Remove-Item $extZip }
+    Compress-Archive -Path (Join-Path $PSScriptRoot 'extension\*') -DestinationPath $extZip
+    Write-Host "Extension for the browser stores: $extZip"
 }

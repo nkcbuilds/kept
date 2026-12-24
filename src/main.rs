@@ -2,24 +2,35 @@
 //!
 //! `kept` opens the app; `kept --hidden` starts it in the tray (how Windows starts it at sign-in);
 //! `kept mcp` runs the MCP server for agents on stdio; `kept serve` runs the local API (for the
-//! browser extension and agents) without a window or tray icon.
+//! browser extension and agents) without a window or tray icon. `kept install` and
+//! `kept uninstall` add Kept to (or take it from) this Windows account; `kept import-eagle
+//! <path>` brings in an Eagle library.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 // Release builds open no console window. `kept mcp` still works: the agent that starts it
 // hands it pipes for stdin and stdout.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod filter;
+mod import;
+mod install;
 mod library;
 mod mcp;
 mod media;
 mod model;
 mod net;
 mod ops;
+mod plugins;
 mod server;
 mod settings;
 mod tray;
 mod ui;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod wincapture;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod winmedia;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -27,7 +38,139 @@ fn main() {
         Some("mcp") => mcp::run(),
         Some("serve") => serve(),
         Some("--version" | "-V") => println!("kept {}", env!("CARGO_PKG_VERSION")),
+        Some("install") => match install::install() {
+            Ok(exe) => {
+                // Start the installed copy (unless this is it) and say where it went.
+                if !install::is_installed_copy() && !args.iter().any(|a| a == "--quiet") {
+                    let _ = std::process::Command::new(&exe).spawn();
+                }
+                println!("Kept is installed in {}", exe.parent().map(|p| p.display().to_string()).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("kept: install failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("uninstall") => {
+            if let Err(e) = install::uninstall() {
+                eprintln!("kept: uninstall failed: {e}");
+                std::process::exit(1);
+            }
+            println!("Kept is uninstalled. Your libraries are where they were.");
+        }
+        Some("update") => match install::check() {
+            Ok(Some(rel)) => {
+                println!("Installing Kept {}...", rel.version);
+                match install::apply(&rel) {
+                    Ok(()) => println!("Kept {} is installed. Restart Kept to use it.", rel.version),
+                    Err(e) => {
+                        eprintln!("kept: update failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(None) => println!("Kept {} is up to date.", env!("CARGO_PKG_VERSION")),
+            Err(e) => {
+                eprintln!("kept: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("capture") => capture_cli(args.get(2).map(String::as_str).unwrap_or("")),
+        Some("import-eagle") => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: kept import-eagle <path to .library>");
+                std::process::exit(2);
+            };
+            if running_api().is_some() {
+                // Two writers on one library.json would lose one side's changes.
+                eprintln!("kept: Kept is open. Use Add > Import an Eagle library in the app, or quit Kept and run this again.");
+                std::process::exit(1);
+            }
+            let store = ui::open_store();
+            match import::import_eagle(&store, std::path::Path::new(dir), |n, t| {
+                if t > 0 && (n % 50 == 0 || n == t) {
+                    eprintln!("{n}/{t}");
+                }
+            }) {
+                Ok(r) => {
+                    store.save_now();
+                    println!("{}", r.summary());
+                }
+                Err(e) => {
+                    eprintln!("kept: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => ui::run(),
+    }
+}
+
+/// The local API of a Kept that's running on this machine's library, if one is.
+fn running_api() -> Option<String> {
+    let want = settings::Settings::load().library_path();
+    let want = std::fs::canonicalize(&want).unwrap_or(want);
+    (server::DEFAULT_PORT..server::DEFAULT_PORT + 5).find_map(|p| {
+        let api = format!("http://127.0.0.1:{p}/api");
+        let v: serde_json::Value = ureq::get(&format!("{api}/ping")).timeout(std::time::Duration::from_millis(400)).call().ok()?.into_json().ok()?;
+        let path = std::path::PathBuf::from(v["libraryPath"].as_str()?);
+        (std::fs::canonicalize(&path).unwrap_or(path) == want).then_some(api)
+    })
+}
+
+/// `kept capture screen|clipboard`: save the whole screen or the clipboard's image to the
+/// library, through the running app when there is one (so it shows up at once), otherwise
+/// straight into the library. Handy to bind to another hotkey tool.
+fn capture_cli(what: &str) {
+    #[cfg(windows)]
+    let img = match what {
+        "screen" => wincapture::capture_screen(),
+        "clipboard" => wincapture::clipboard_image(),
+        _ => {
+            eprintln!("usage: kept capture screen|clipboard");
+            std::process::exit(2);
+        }
+    };
+    #[cfg(not(windows))]
+    let img: Option<image::RgbaImage> = {
+        let _ = what;
+        eprintln!("kept: capture needs Windows");
+        std::process::exit(1);
+    };
+    let Some(img) = img else {
+        eprintln!("kept: {}", if what == "screen" { "couldn't capture the screen" } else { "there's no image on the clipboard" });
+        std::process::exit(1);
+    };
+    let name = format!("{} {}.png", if what == "screen" { "Screenshot" } else { "Clipboard" }, library::short_date(library::now_ms()));
+    let mut png = Vec::new();
+    if let Err(e) = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
+        eprintln!("kept: {e}");
+        std::process::exit(1);
+    }
+    if let Some(api) = running_api() {
+        // A folder of its own, so the file (and the item) keep the clean name.
+        let dir = std::env::temp_dir().join(format!("kept-capture-{}", std::process::id()));
+        let tmp = dir.join(&name);
+        let sent = std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::write(&tmp, &png).is_ok()
+            && ureq::post(&format!("{api}/import")).send_json(serde_json::json!({ "paths": [tmp.to_string_lossy()], "allowDuplicate": true })).is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        if sent {
+            println!("Saved {name}");
+            return;
+        }
+    }
+    let store = ui::open_store();
+    let opts = library::AddOpts { allow_duplicate: true, origin: "capture".into(), ..Default::default() };
+    match store.edit(|lib| lib.add_bytes(&png, Some(&name), Some("image/png"), &opts)) {
+        Ok(_) => {
+            store.save_now();
+            println!("Saved {name}");
+        }
+        Err(e) => {
+            eprintln!("kept: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
