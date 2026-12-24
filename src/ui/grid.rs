@@ -574,12 +574,16 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
                 .child(text(label).font(th::TINY).color(th::white()).single_line().shrink().truncate()),
         );
     }
-    // A liked item wears a small white heart, as in the reference.
+    // A liked item wears a small heart on a dark chip, which reads on light pictures too.
     if c.liked {
         body = body.child(
-            el().absolute(8.0, 8.0)
+            el().absolute(6.0, 6.0)
+                .size(24.0, 24.0)
+                .radius(12.0)
+                .center()
                 .inert()
-                .child(icon(&ic::HEART_FILLED, 14.0).color(if white_card { th::like() } else { th::white() })),
+                .fill(Color::srgba(0x161616b3))
+                .child(icon(&ic::HEART_FILLED, 12.0).color(th::like())),
         );
     }
     // The like button shows while the pointer is over the tile.
@@ -733,14 +737,25 @@ fn trash_banner(n: usize) -> El {
 }
 
 fn empty_state(s: &State) -> El {
-    let (title, body) = match &s.view {
-        View::Trash => ("The trash is empty", "Deleted items wait here until you empty the trash."),
-        View::Likes => ("Nothing liked yet", "Hover a tile and press the heart, or select items and press L."),
-        _ if !s.filters.query.is_empty() || s.filters.active() > 0 => ("Nothing matches", "Try other words or clear some filters."),
-        View::Folder(_) => ("This collection is empty", "Drop files here, or drag items from the grid onto the collection in the sidebar."),
-        View::Smart(_) => ("No matches yet", "Items that fit this smart folder's rules show up here."),
-        _ => ("Start your library", "Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension."),
+    let searching = !s.filters.query.is_empty() || s.filters.active() > 0;
+    let library_empty = s.store.lock().data.items.iter().all(|it| it.deleted.is_some());
+    // Title, explanation, icon, and whether to offer importing.
+    let (title, body, glyph, import): (&str, &str, &rune::Icon, bool) = match &s.view {
+        View::Trash => ("The trash is empty", "Deleted items wait here until you empty the trash.", &ic::TRASH, false),
+        View::Likes => ("Nothing liked yet", "Hover a tile and press the heart, or select items and press L.", &ic::HEART_FILLED, false),
+        _ if searching => ("Nothing matches", "Try other words or clear some filters.", &ic::SEARCH, false),
+        View::Folder(_) => ("This collection is empty", "Drop files here, or drag items from the grid onto the collection in the sidebar.", &ic::UPLOAD, true),
+        View::Smart(_) => ("No matches yet", "Items that fit this smart folder's rules show up here.", &ic::SEARCH_SMART, false),
+        View::Duplicates => ("No duplicates", "Every file in this library is here only once.", &ic::DUPLICATE, false),
+        View::Similar(_) => ("Nothing looks like this", "No other picture in the library is close to this one.", &ic::SIMILAR, false),
+        View::Tag(_) => ("Nothing has this tag", "Items you tag with it show up here.", &ic::TAG, false),
+        _ if library_empty => ("Start your library", "Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension.", &ic::UPLOAD, true),
+        View::Uncategorized => ("Inbox zero", "Everything is in a collection. New finds that aren't filed yet land here.", &ic::INBOX, false),
+        View::Untagged => ("Everything is tagged", "Items without a tag show up here.", &ic::TAG, false),
+        View::Recent => ("Nothing new this week", "Items you add show up here for seven days.", &ic::CLOCK, true),
+        _ => ("Start your library", "Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension.", &ic::UPLOAD, true),
     };
+    let tint = if s.view == View::Likes { th::like() } else { th::text() };
     col()
         .key("empty")
         .w_full()
@@ -755,11 +770,11 @@ fn empty_state(s: &State) -> El {
                 .gradient(Color::srgb(0x343434), Color::srgb(0x262626))
                 .border(1.0, if s.drop_hover { th::accent() } else { Color::srgba(0xffffff14) })
                 .shadow(10.0, 30.0, Color::srgba(0x00000080))
-                .child(icon(if s.view == View::Trash { &ic::TRASH } else if s.view == View::Likes { &ic::HEART_FILLED } else { &ic::UPLOAD }, 28.0).color(if s.view == View::Likes { th::like() } else { th::text() })),
+                .child(icon(glyph, 28.0).color(tint)),
         )
         .child(text(title).font(th::TITLE).color(th::text()))
         .child(text(body).font(th::BODY.lh(19.0)).color(th::muted()).max_w(360.0).wrap().align(rune::Align::Center))
-        .children((!matches!(s.view, View::Trash | View::Likes)).then(|| {
+        .children(import.then(|| {
             row()
                 .gap(8.0)
                 .mt(6.0)

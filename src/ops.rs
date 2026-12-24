@@ -25,10 +25,14 @@ pub fn import_paths(store: &Store, paths: &[PathBuf], opts: &AddOpts) -> Vec<Str
             }
             continue;
         }
-        let r = store.edit(|lib| lib.add_file(&f, opts));
+        let r = store.add_file(&f, opts);
         match r {
             Ok(id) => {
-                store.process(&id);
+                // A file already in the library comes back as the existing item, which already
+                // has its thumbnail.
+                if store.lock().get(&id).is_some_and(|it| it.thumb.is_none() && !it.thumb_failed) {
+                    store.process(&id);
+                }
                 ids.push(id);
             }
             Err(e) => eprintln!("kept: could not import {}: {e}", f.display()),
@@ -67,9 +71,7 @@ pub fn save_url(store: &Store, url: &str, referer: Option<&str>, opts: &AddOpts)
     if o.source_url.is_empty() && url.starts_with("http") {
         o.source_url = url.to_string();
     }
-    let id = store
-        .edit(|lib| lib.add_bytes(&d.bytes, d.filename.as_deref(), Some(&d.mime), &o))
-        .map_err(|e| e.to_string())?;
+    let id = store.add_bytes(&d.bytes, d.filename.as_deref(), Some(&d.mime), &o).map_err(|e| e.to_string())?;
     store.process(&id);
     Ok(id)
 }

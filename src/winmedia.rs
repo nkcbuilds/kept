@@ -20,6 +20,11 @@ thread_local! {
     };
 }
 
+/// Set up COM on this thread (once), for the shell and for WIC.
+pub fn com() {
+    COM.with(|_| {});
+}
+
 /// The thumbnail Explorer would show for `path`, at least `size` pixels on its longest side
 /// when the handler can make one that big. `None` when no handler makes a real thumbnail
 /// (Kept never takes the generic file-type icon).

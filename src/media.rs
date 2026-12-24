@@ -16,12 +16,43 @@ pub const THUMB_MAX: u32 = 720;
 /// Longest side of the large preview Quick Look shows for formats it can't draw itself.
 pub const PREVIEW_MAX: u32 = 2048;
 
+/// Tell the window about a finished item. During a burst (an import, the backlog after an
+/// Eagle import) results go out together every 150 ms: each one makes a big library re-run its
+/// query and counts, which would otherwise happen on every frame.
+fn publish(store: &Store) {
+    if !store.media_done() {
+        store.lock().touch();
+        store.changed();
+    }
+}
+
 pub fn start(store: &Store) {
     let (tx, rx) = mpsc::channel::<String>();
     store.set_media_queue(tx);
-    // Two workers share the queue.
+    let (ptx, prx) = mpsc::channel::<()>();
+    store.set_media_done(ptx);
+    {
+        let store = store.clone();
+        std::thread::Builder::new()
+            .name("kept-media-publish".into())
+            .spawn(move || {
+                // Blocks (no CPU) until a result arrives, then gathers what follows for a moment.
+                while prx.recv().is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    while prx.try_recv().is_ok() {}
+                    store.lock().touch();
+                    store.changed();
+                }
+            })
+            .ok();
+    }
+    // Workers share the queue: as many as the machine has cores to spare, leaving two for the
+    // window and the rest of the system, between two and six.
+    // `KEPT_MEDIA_WORKERS` sets the number, for measuring.
+    let spare = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(2).clamp(2, 6);
+    let workers = std::env::var("KEPT_MEDIA_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(spare);
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-    for n in 0..2 {
+    for n in 0..workers {
         let store = store.clone();
         let rx = rx.clone();
         std::thread::Builder::new()
@@ -194,12 +225,16 @@ pub fn process(store: &Store, id: &str) {
         )
     };
     let thumbs = root.join("thumbs");
+    let started = std::time::Instant::now();
     let r = match (kind, file.as_deref(), thumb_src) {
         // A link or page screenshot: shrink it and take its palette.
-        (_, _, Some(src)) => image_job(&src, &thumbs, id, false),
+        (_, _, Some(src)) => image_job(&src, "", &thumbs, id, false),
         (Kind::Image, Some(f), _) if ext == "svg" => svg_job(f),
+        // Kept's own readers first: PSD skips the layers, and RAW takes the camera's full-size
+        // preview (a generic TIFF reader would find only the tiny thumbnail in front of it).
+        (Kind::Image, Some(f), _) if matches!(ext.as_str(), "psd" | "psb") || RAW_EXTS.contains(&ext.as_str()) => document_job(f, &ext, &thumbs, id),
         (Kind::Image, Some(f), _) => {
-            let r = image_job(f, &thumbs, id, true);
+            let r = image_job(f, &ext, &thumbs, id, true);
             if r.failed { document_job(f, &ext, &thumbs, id) } else { r }
         }
         (Kind::Video, Some(f), _) => video_job(f, &thumbs, id),
@@ -207,7 +242,12 @@ pub fn process(store: &Store, id: &str) {
         (Kind::File, Some(f), _) => document_job(f, &ext, &thumbs, id),
         _ => return,
     };
+    let worked = started.elapsed();
     let hash = if need_hash { file.as_deref().and_then(|f| file_hash(f).ok()) } else { None };
+    if timing() {
+        let hashed = started.elapsed() - worked;
+        eprintln!("media {:>7.1} ms  hash {:>6.1} ms  {ext:<5} {}x{}{}", worked.as_secs_f64() * 1e3, hashed.as_secs_f64() * 1e3, r.width, r.height, if r.failed { "  FAILED" } else { "" });
+    }
     {
         let mut lib = store.lock();
         if let Some(h) = &hash {
@@ -244,16 +284,45 @@ pub fn process(store: &Store, id: &str) {
             }
             it.thumb_failed = r.failed;
         }
-        lib.touch();
     }
-    store.changed();
+    publish(store);
 }
 
+/// `KEPT_TIMING` logs how long each item took.
+fn timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KEPT_TIMING").is_some())
+}
+
+/// Decode a picture, upright by its EXIF orientation.
 fn open_image(path: &Path) -> Option<DynamicImage> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let mut reader = reader;
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     reader.no_limits();
-    reader.decode().ok()
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Some(img)
+}
+
+/// Formats Windows decodes better than Kept's own readers: JPEG shrinks while it decodes, WebP is
+/// several times faster, and HEIC, AVIF and JPEG XR need Windows' codecs anyway.
+const WIC_FIRST: [&str; 12] = ["jpg", "jpeg", "jpe", "jfif", "webp", "heic", "heif", "hif", "avif", "jxr", "wdp", "hdp"];
+
+/// A picture for a thumbnail, at least `min_side` on its longest side when it is that big,
+/// upright, with its full upright size.
+fn open_picture(path: &Path, ext: &str, min_side: u32) -> Option<(DynamicImage, (u32, u32))> {
+    #[cfg(windows)]
+    let wic = || crate::wicimage::decode(crate::wicimage::Source::File(path), min_side).map(|d| (d.img, d.full));
+    #[cfg(not(windows))]
+    let wic = || None;
+    let own = || open_image(path).map(|i| {
+        let dims = i.dimensions();
+        (i, dims)
+    });
+    if WIC_FIRST.contains(&ext) { wic().or_else(own) } else { own().or_else(wic) }
 }
 
 /// Write `img` (shrunk to `max` on its longest side) as `<stem>.jpg`, or `.png` when it has
@@ -277,12 +346,12 @@ fn write_image(img: &DynamicImage, dir: &Path, stem: &str, max: u32) -> Option<S
     saved.then_some(name)
 }
 
-fn image_job(src: &Path, thumbs: &Path, id: &str, original: bool) -> Result_ {
-    let Some(img) = open_image(src) else {
+fn image_job(src: &Path, ext: &str, thumbs: &Path, id: &str, original: bool) -> Result_ {
+    let Some((img, (w, h))) = open_picture(src, ext, THUMB_MAX) else {
         return Result_ { failed: original, ..Default::default() };
     };
-    let (w, h) = img.dimensions();
-    let small = if w.max(h) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
+    // A decoder that shrinks while decoding hands back less than the full size already.
+    let small = if img.width().max(img.height()) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
     let thumb = write_image(&small, thumbs, id, THUMB_MAX);
     Result_ {
         failed: thumb.is_none() && original,
@@ -320,7 +389,7 @@ fn picture_result(img: DynamicImage, thumbs: &Path, id: &str, dims: Option<(u32,
 fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
     match ext {
         "psd" | "psb" => {
-            if let Some((img, dims)) = psd_image(src) {
+            if let Some((img, dims)) = crate::psdread::composite(src, PREVIEW_MAX).map(|(i, d)| (DynamicImage::ImageRgba8(i), d)).or_else(|| psd_image(src)) {
                 return picture_result(img, thumbs, id, Some(dims));
             }
         }
@@ -333,8 +402,8 @@ fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
             }
         }
         e if RAW_EXTS.contains(&e) => {
-            if let Some(img) = raw_preview(src) {
-                return picture_result(img, thumbs, id, None);
+            if let Some((img, dims)) = raw_preview(src) {
+                return picture_result(img, thumbs, id, dims);
             }
         }
         "ttf" | "otf" | "ttc" => {
@@ -377,28 +446,90 @@ fn psd_image(src: &Path) -> Option<(DynamicImage, (u32, u32))> {
     Some((DynamicImage::ImageRgba8(img), (w, h)))
 }
 
-/// The biggest JPEG a RAW file carries for previews.
-fn raw_preview(src: &Path) -> Option<DynamicImage> {
+/// The biggest JPEG a RAW file carries for previews, upright, decoded no bigger than Quick Look
+/// needs. With it, the photo's own size when the file says (TIFF-based RAW formats do).
+fn raw_preview(src: &Path) -> Option<(DynamicImage, Option<(u32, u32)>)> {
     let bytes = std::fs::read(src).ok()?;
-    let mut best: Option<(u64, usize)> = None;
-    let mut i = 0;
+    let mut best: Option<(u64, usize, (u32, u32))> = None;
     let mut tried = 0;
-    while i + 4 < bytes.len() && tried < 64 {
-        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF && matches!(bytes[i + 3], 0xC0..=0xFE) {
+    // Look for JPEG starts (FF D8 FF Cx..FE).
+    let mut i = 0;
+    while let Some(k) = bytes[i..].iter().position(|b| *b == 0xFF) {
+        let at = i + k;
+        if at + 4 >= bytes.len() || tried >= 64 {
+            break;
+        }
+        if bytes[at + 1] == 0xD8 && bytes[at + 2] == 0xFF && matches!(bytes[at + 3], 0xC0..=0xFE) {
             tried += 1;
-            let dims = ImageReader::with_format(std::io::Cursor::new(&bytes[i..]), image::ImageFormat::Jpeg).into_dimensions().ok();
-            if let Some((w, h)) = dims {
+            if let Some((w, h)) = jpeg_size(&bytes[at..]) {
                 let area = w as u64 * h as u64;
-                if area > 160 * 120 && best.is_none_or(|(a, _)| area > a) {
-                    best = Some((area, i));
+                if area > 160 * 120 && best.is_none_or(|(a, _, _)| area > a) {
+                    best = Some((area, at, (w, h)));
                 }
             }
         }
-        i += 1;
+        i = at + 1;
     }
-    let (_, at) = best?;
-    let img = image::load_from_memory_with_format(&bytes[at..], image::ImageFormat::Jpeg).ok()?;
-    Some(img)
+    let (_, at, (w, h)) = best?;
+    #[cfg(windows)]
+    let decoded = crate::wicimage::decode(crate::wicimage::Source::Bytes(&bytes[at..]), PREVIEW_MAX).map(|d| d.img);
+    #[cfg(not(windows))]
+    let decoded = None;
+    let mut img = decoded.or_else(|| image::load_from_memory_with_format(&bytes[at..], image::ImageFormat::Jpeg).ok())?;
+    // The embedded JPEG usually carries no orientation; the RAW's own TIFF header does.
+    let mut full = (w, h);
+    if let Some(o) = tiff_orientation(&bytes).and_then(image::metadata::Orientation::from_exif) {
+        img.apply_orientation(o);
+        if (5..=8).contains(&o.to_exif()) {
+            full = (h, w);
+        }
+    }
+    Some((img, Some(full)))
+}
+
+/// A JPEG's size from its frame header, without decoding anything.
+fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    while i + 9 < b.len() {
+        if b[i] != 0xFF {
+            return None;
+        }
+        let m = b[i + 1];
+        if m == 0xFF {
+            i += 1;
+            continue;
+        }
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        // SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+            let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if m == 0xDA || len < 2 {
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// The orientation tag (274) in the first IFD of a TIFF-based file (NEF, CR2, ARW, DNG, ORF,
+/// RW2, PEF and others).
+fn tiff_orientation(b: &[u8]) -> Option<u8> {
+    let le = match b.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| b.get(o..o + 2).map(|s| if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) });
+    let u32_at = |o: usize| b.get(o..o + 4).map(|s| if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) });
+    let ifd = u32_at(4)? as usize;
+    let n = u16_at(ifd)? as usize;
+    (0..n.min(512)).find_map(|e| {
+        let at = ifd + 2 + e * 12;
+        (u16_at(at)? == 274).then(|| u16_at(at + 8)).flatten().and_then(|v| u8::try_from(v).ok()).filter(|v| (1..=8).contains(v))
+    })
 }
 
 /// The preview picture inside a zip-based file (Sketch, Krita, Keynote, Office…).

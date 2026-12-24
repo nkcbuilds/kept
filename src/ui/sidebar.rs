@@ -187,10 +187,10 @@ pub fn sidebar(s: &State, cx: &mut Cx<State>, counts: &Counts) -> El {
                 .hover_fill(th::field())
                 .help(if port > 0 { format!("Extension and agents connect on port {port}") } else { "The local API is off".into() })
                 .child(el().size(7.0, 7.0).radius(4.0).fill(if port > 0 { th::ok() } else { th::faint() }))
-                .on_press(|s: &mut State| s.modal = Some(Modal::Settings { tab: 1 })),
+                .on_press(|s: &mut State| s.modal = Some(Modal::Settings { tab: super::tab::EXTENSION })),
         )
         .child(icon_btn("open-settings", &ic::SETTINGS, "Settings, extension & agents", false, |s: &mut State, _| {
-            s.modal = Some(Modal::Settings { tab: 0 })
+            s.modal = Some(Modal::Settings { tab: super::tab::GENERAL })
         }));
 
     col()
@@ -219,15 +219,15 @@ fn library_menu(s: &mut State, tx: &mut Tx) {
         .separator()
         .item(PopupItem::new("settings", "Settings…"))
         .item(PopupItem::new("ext", "Browser extension…"))
-        .item(PopupItem::new("agents", "Agents & API…"));
+        .item(PopupItem::new("agents", "Agents…"));
     tx.popup_menu(menu, "lib-switch", move |s: &mut State, pick, tx| match pick {
         Some("open") => actions::choose_library(s, tx),
         Some("reveal") => {
             let _ = tx.open_path(s.store.root());
         }
-        Some("settings") => s.modal = Some(Modal::Settings { tab: 0 }),
-        Some("ext") => s.modal = Some(Modal::Settings { tab: 1 }),
-        Some("agents") => s.modal = Some(Modal::Settings { tab: 2 }),
+        Some("settings") => s.modal = Some(Modal::Settings { tab: super::tab::GENERAL }),
+        Some("ext") => s.modal = Some(Modal::Settings { tab: super::tab::EXTENSION }),
+        Some("agents") => s.modal = Some(Modal::Settings { tab: super::tab::AGENTS }),
         Some(p) if p.starts_with("lib-") => {
             if let Some(path) = p[4..].parse::<usize>().ok().and_then(|i| recent.get(i)) {
                 actions::switch_library(s, path.clone(), tx);

@@ -246,7 +246,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             ',' => {
-                s.modal = Some(Modal::Settings { tab: 0 });
+                s.modal = Some(Modal::Settings { tab: super::tab::GENERAL });
                 true
             }
             'i' => {
@@ -988,7 +988,7 @@ fn save_picture(s: &mut State, img: image::RgbaImage, name: &str, origin: &str, 
     let mut opts = s.add_opts(origin);
     opts.allow_duplicate = true;
     let fname = format!("{name} {}.png", crate::library::short_date(crate::library::now_ms()));
-    if let Ok(id) = s.store.edit(|lib| lib.add_bytes(&png, Some(&fname), Some("image/png"), &opts)) {
+    if let Ok(id) = s.store.add_bytes(&png, Some(&fname), Some("image/png"), &opts) {
         s.store.process(&id);
         s.select_only(&id);
         s.toast(format!("Saved {}", name.to_lowercase()), tx);

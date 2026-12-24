@@ -114,7 +114,8 @@ accepts local tools and browser extensions, never ordinary web pages.
 | --- | --- |
 | `KEPT_LIBRARY` | library folder to open (overrides the saved choice) |
 | `KEPT_CONFIG_DIR` | where `settings.json` lives (default `%APPDATA%\Kept`) |
-| `KEPT_TIMING` | log query, layout and save timings to stderr |
+| `KEPT_TIMING` | log query, layout and save timings, and how long each imported file took to preview and hash, to stderr |
+| `KEPT_MEDIA_WORKERS` | how many files are previewed at once (default: CPU threads − 2, between 2 and 6) |
 | `KEPT_DEBUG` | log global shortcut registration and captures |
 | `KEPT_UPDATE_FEED` | a release feed in GitHub's format, to test updates |
 

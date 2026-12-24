@@ -22,6 +22,7 @@ mod model;
 mod net;
 mod ops;
 mod plugins;
+mod psdread;
 mod server;
 mod settings;
 mod tray;
@@ -35,6 +36,9 @@ mod winmedia;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winshell;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod wicimage;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -186,7 +190,7 @@ fn capture_cli(what: &str) {
     }
     let store = ui::open_store();
     let opts = library::AddOpts { allow_duplicate: true, origin: "capture".into(), ..Default::default() };
-    match store.edit(|lib| lib.add_bytes(&png, Some(&name), Some("image/png"), &opts)) {
+    match store.add_bytes(&png, Some(&name), Some("image/png"), &opts) {
         Ok(_) => {
             store.save_now();
             println!("Saved {name}");

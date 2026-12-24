@@ -520,7 +520,7 @@ fn save(store: &Store, req: &Req) -> R {
                 let bytes = b64_decode(data).ok_or_else(|| bad("bad base64 data"))?;
                 let filename = b["filename"].as_str();
                 let mime = b["mime"].as_str();
-                let id = store.edit(|lib| lib.add_bytes(&bytes, filename, mime, &opts)).map_err(|e| (500, e.to_string()))?;
+                let id = store.add_bytes(&bytes, filename, mime, &opts).map_err(|e| (500, e.to_string()))?;
                 store.process(&id);
                 id
             } else if let Some(src) = b["srcUrl"].as_str().filter(|s| !s.is_empty()) {

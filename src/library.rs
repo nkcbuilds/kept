@@ -430,70 +430,37 @@ impl Library {
         }
     }
 
-    /// Copy a file from disk into the library.
-    pub fn add_file(&mut self, src: &Path, opts: &AddOpts) -> std::io::Result<String> {
-        let meta = std::fs::metadata(src)?;
-        if !meta.is_file() {
-            return Err(std::io::Error::other("not a file"));
+    /// The item holding `hash`, refiled where `opts` sends it, unless duplicates are wanted.
+    fn reuse_hash(&mut self, hash: &str, opts: &AddOpts) -> Option<String> {
+        if opts.allow_duplicate || hash.is_empty() {
+            return None;
         }
-        let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let hash = crate::media::file_hash(src).unwrap_or_default();
-        if !opts.allow_duplicate
-            && !hash.is_empty()
-            && let Some(id) = self.find_by_hash(&hash)
-        {
-            return Ok(self.reuse(&id, opts));
-        }
-        let kind = kind_for_ext(&ext);
-        let mut it = self.base_item(kind, opts);
-        it.hash = hash;
-        if it.name.is_empty() {
-            it.name = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        }
-        let rel = format!("files/{}{}{}", it.id, if ext.is_empty() { "" } else { "." }, ext);
-        std::fs::copy(src, self.abs(&rel))?;
-        it.ext = ext;
-        it.size = meta.len();
-        it.file = Some(rel);
-        let folders = opts.folders.clone();
-        Ok(self.push(it, &folders))
+        let id = self.find_by_hash(hash)?;
+        Some(self.reuse(&id, opts))
     }
 
-    /// Store raw bytes (from the extension, the clipboard or a download).
-    pub fn add_bytes(&mut self, bytes: &[u8], filename: Option<&str>, mime: Option<&str>, opts: &AddOpts) -> std::io::Result<String> {
-        let mut ext = sniff_ext(bytes).to_string();
-        if ext.is_empty() {
-            ext = mime.map(ext_for_mime).unwrap_or("").to_string();
+    /// Add a file already copied into `files/` (by [`StagedFile::copy_into`] or
+    /// [`StagedFile::write_into`]).
+    fn add_staged(&mut self, f: StagedFile, opts: &AddOpts) -> String {
+        // Another import may have added the same bytes while this one copied.
+        if let Some(id) = self.reuse_hash(&f.hash, opts) {
+            if let Some(rel) = &f.rel {
+                let _ = std::fs::remove_file(self.abs(rel));
+            }
+            return id;
         }
-        if ext.is_empty() {
-            ext = filename
-                .and_then(|f| Path::new(f).extension())
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_else(|| "bin".into());
-        }
-        let hash = crate::media::bytes_hash(bytes);
-        if !opts.allow_duplicate
-            && let Some(id) = self.find_by_hash(&hash)
-        {
-            return Ok(self.reuse(&id, opts));
-        }
-        let kind = kind_for_ext(&ext);
+        let kind = kind_for_ext(&f.ext);
         let mut it = self.base_item(kind, opts);
-        it.hash = hash;
+        it.id = f.id;
+        it.hash = f.hash;
         if it.name.is_empty() {
-            it.name = filename
-                .map(|f| Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_stem(&s))
-                .unwrap_or_else(|| format!("{} {}", kind.label(), short_date(it.added)));
+            it.name = f.name.unwrap_or_else(|| format!("{} {}", kind.label(), short_date(it.added)));
         }
-        let rel = format!("files/{}.{}", it.id, ext);
-        write_atomic(&self.abs(&rel), bytes)?;
-        it.ext = ext;
-        it.size = bytes.len() as u64;
-        it.file = Some(rel);
+        it.ext = f.ext;
+        it.size = f.size;
+        it.file = f.rel;
         let folders = opts.folders.clone();
-        Ok(self.push(it, &folders))
+        self.push(it, &folders)
     }
 
     /// A bookmark. Metadata and its preview come later (`set_link_meta`, `set_thumb_bytes`).
@@ -915,6 +882,78 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// A file on its way into the library: hashed, then copied (or written) into `files/` under
+/// its new id, all before the library is locked, so a big import never stalls the window.
+pub struct StagedFile {
+    id: String,
+    ext: String,
+    name: Option<String>,
+    size: u64,
+    hash: String,
+    /// `files/<id>.<ext>`, once the bytes are in place.
+    rel: Option<String>,
+    src: Option<PathBuf>,
+}
+
+impl StagedFile {
+    /// Read and hash a file on disk.
+    pub fn hash(src: &Path) -> std::io::Result<StagedFile> {
+        let meta = std::fs::metadata(src)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        Ok(StagedFile {
+            id: new_id(),
+            ext: src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(),
+            name: src.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()),
+            size: meta.len(),
+            hash: crate::media::file_hash(src).unwrap_or_default(),
+            rel: None,
+            src: Some(src.to_path_buf()),
+        })
+    }
+
+    /// Bytes from the extension, the clipboard or a download, typed by their content first.
+    pub fn from_bytes(bytes: &[u8], filename: Option<&str>, mime: Option<&str>) -> StagedFile {
+        let mut ext = sniff_ext(bytes).to_string();
+        if ext.is_empty() {
+            ext = mime.map(ext_for_mime).unwrap_or("").to_string();
+        }
+        if ext.is_empty() {
+            ext = filename
+                .and_then(|f| Path::new(f).extension())
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_else(|| "bin".into());
+        }
+        let name = filename
+            .map(|f| Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_stem(&s));
+        StagedFile { id: new_id(), ext, name, size: bytes.len() as u64, hash: crate::media::bytes_hash(bytes), rel: None, src: None }
+    }
+
+    fn file_name(&self) -> String {
+        if self.ext.is_empty() { self.id.clone() } else { format!("{}.{}", self.id, self.ext) }
+    }
+
+    /// Copy the source file into the library at `root`.
+    pub fn copy_into(mut self, root: &Path) -> std::io::Result<StagedFile> {
+        let name = self.file_name();
+        let src = self.src.clone().ok_or_else(|| std::io::Error::other("no source file"))?;
+        std::fs::copy(&src, root.join("files").join(&name))?;
+        self.rel = Some(format!("files/{name}"));
+        Ok(self)
+    }
+
+    /// Write `bytes` into the library at `root`.
+    pub fn write_into(mut self, root: &Path, bytes: &[u8]) -> std::io::Result<StagedFile> {
+        let name = self.file_name();
+        write_atomic(&root.join("files").join(&name), bytes)?;
+        self.rel = Some(format!("files/{name}"));
+        Ok(self)
+    }
+}
+
 // The shared store -----------------------------------------------------------------------------
 
 type Notify = Box<dyn Fn() + Send + Sync>;
@@ -924,6 +963,8 @@ pub struct StoreInner {
     dirty: AtomicBool,
     notify: Mutex<Option<Notify>>,
     media: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    /// Wakes the media publisher (see `media::publish`).
+    media_done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 #[derive(Clone)]
@@ -936,6 +977,7 @@ impl Store {
             dirty: AtomicBool::new(false),
             notify: Mutex::new(None),
             media: Mutex::new(None),
+            media_done: Mutex::new(None),
         }))
     }
 
@@ -955,6 +997,37 @@ impl Store {
         r
     }
 
+    /// Copy a file from disk into the library. Hashing and copying happen before the library
+    /// is locked, so the window keeps drawing through a big import.
+    pub fn add_file(&self, src: &Path, opts: &AddOpts) -> std::io::Result<String> {
+        let staged = StagedFile::hash(src)?;
+        if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts)) {
+            return Ok(id);
+        }
+        let root = self.root();
+        let staged = staged.copy_into(&root)?;
+        Ok(self.edit(|lib| lib.add_staged(staged, opts)))
+    }
+
+    /// Store raw bytes, writing the file before the library is locked.
+    pub fn add_bytes(&self, bytes: &[u8], filename: Option<&str>, mime: Option<&str>, opts: &AddOpts) -> std::io::Result<String> {
+        let staged = StagedFile::from_bytes(bytes, filename, mime);
+        if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts)) {
+            return Ok(id);
+        }
+        let root = self.root();
+        let staged = staged.write_into(&root, bytes)?;
+        Ok(self.edit(|lib| lib.add_staged(staged, opts)))
+    }
+
+    /// Like [`Self::edit`], but saves and tells the UI only when `f` returns something.
+    fn edit_if<R>(&self, f: impl FnOnce(&mut Library) -> Option<R>) -> Option<R> {
+        let r = f(&mut self.lock())?;
+        self.lock().touch();
+        self.changed();
+        Some(r)
+    }
+
     pub fn changed(&self) {
         self.0.dirty.store(true, Ordering::Release);
         if let Some(n) = self.0.notify.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -968,6 +1041,16 @@ impl Store {
 
     pub fn set_media_queue(&self, tx: std::sync::mpsc::Sender<String>) {
         *self.0.media.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    pub fn set_media_done(&self, tx: std::sync::mpsc::Sender<()>) {
+        *self.0.media_done.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// Hand a finished media item to the publisher, which shows results in batches. False
+    /// when there is none (the caller then shows it at once).
+    pub fn media_done(&self) -> bool {
+        self.0.media_done.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(()).is_ok())
     }
 
     /// Ask the media worker to (re)build an item's thumbnail, size and palette.

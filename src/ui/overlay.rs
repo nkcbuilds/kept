@@ -26,6 +26,9 @@ pub fn layers(s: &State, cx: &mut Cx<State>) -> Vec<El> {
     if let Some(m) = &s.modal {
         out.push(modal(s, m));
     }
+    if let Some(req) = &s.menu {
+        menu(req, &mut out);
+    }
     if !s.toasts.is_empty() {
         out.push(toasts(s));
     }
@@ -768,7 +771,7 @@ fn switch_row(key: &str, title: &str, sub: &str, on: bool, enabled: bool, f: imp
 }
 
 fn settings_dialog(s: &State, tab: u8) -> El {
-    let tabs = ["General", "Capture", "Plugins", "Extension", "Agents", "About"];
+    let tabs = super::tab::NAMES;
     let mut tabbar = row().key("set-tabs").gap(2.0).px(3.0).h(36.0).radius(10.0).items_center().fill(th::field());
     for (i, t) in tabs.iter().enumerate() {
         let on = tab as usize == i;
@@ -788,7 +791,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
     let port = crate::server::port();
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "kept.exe".into());
     let body = match tab {
-        0 => {
+        super::tab::GENERAL => {
             let lib = s.store.lock();
             let path = lib.root.to_string_lossy().to_string();
             let name = lib.data.name.clone();
@@ -885,10 +888,10 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                     .wrap(),
             )
         }
-        1 => capture_tab(s),
-        2 => plugins_tab(s),
-        5 => about_tab(s),
-        3 => {
+        super::tab::CAPTURE => capture_tab(s),
+        super::tab::PLUGINS => plugins_tab(s),
+        super::tab::ABOUT => about_tab(s),
+        super::tab::EXTENSION => {
             let dir = extension_dir();
             let d2 = dir.clone();
             col()
@@ -898,9 +901,9 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .child(section_label("Install"))
                 .child(text("1. Open chrome://extensions (or edge://extensions).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
                 .child(code_block("ext-path", dir.to_string_lossy().to_string()))
-                .child(button("ext-open", "Open extension folder", true, move |_: &mut State, tx: &mut Tx| {
+                .child(row().child(button("ext-open", "Open extension folder", true, move |_: &mut State, tx: &mut Tx| {
                     let _ = tx.open_path(&d2);
-                }))
+                })))
                 .child(section_label("In the browser"))
                 .child(text("Alt+Shift+K  Popup  ·  Alt+Shift+S  Save page  ·  Alt+Shift+A  Capture area  ·  Alt+Shift+F  Full page\nAlt+right-click an image  Save it at once  ·  Drag an image  Drop it on a folder\nChange shortcuts at chrome://extensions/shortcuts")
                     .font(th::SMALL.lh(19.0))
@@ -937,7 +940,12 @@ fn settings_dialog(s: &State, tab: u8) -> El {
         "dlg-settings",
         "Settings",
         620.0,
-        col().w_full().min_h(430.0).gap(16.0).child(tabbar).child(body),
+        // One height for every tab, so the dialog doesn't jump as you switch; a long tab scrolls.
+        col()
+            .w_full()
+            .gap(16.0)
+            .child(tabbar)
+            .child(col().key(format!("set-body-{tab}")).w_full().h(520.0).child(body).scroll(ScrollSpec::default())),
         button("dlg-done", "Done", true, |s: &mut State, _| s.modal = None),
     )
 }
@@ -1168,4 +1176,36 @@ fn _kind_icon(k: Kind) -> &'static rune::Icon {
         Kind::File => &ic::FILE,
         Kind::Audio => &ic::AUDIO,
     }
+}
+
+/// The open pop-up or context menu, in Kept's colours. Rune hands each menu over (see
+/// `in_window_popup_menus`), so they all share this look: right-click menus, the filter
+/// pickers and the library menu.
+fn menu(req: &rune::PopupMenuRequest, out: &mut Vec<El>) {
+    use rune_kit_core::{Kit, Menu, MenuCheckPlacement, PaletteSeed};
+    thread_local! {
+        static KIT: Kit = {
+            let mut k = Kit::from_palette(PaletteSeed { bg: th::raised(), fg: th::text(), accent: th::accent() });
+            // A soft drop shadow lifts the menu off busy thumbnails.
+            let lift = vec![
+                rune::Shadow { y: 8.0, blur: 28.0, color: Color::srgba(0x00000099), ..Default::default() },
+                rune::Shadow { y: 1.0, blur: 3.0, color: Color::srgba(0x00000066), ..Default::default() },
+            ];
+            k.elevation.floating = lift.clone();
+            k.elevation.md = lift;
+            k
+        };
+    }
+    KIT.with(|kit| {
+        Menu::from_popup_menu("popup", req, |s: &mut State, picked, tx: &mut Tx| {
+            s.menu = None;
+            tx.resolve_popup_menu(picked);
+        })
+        .surface_fill(th::raised())
+        .border_color(th::line_strong())
+        .check_placement(MenuCheckPlacement::Trailing)
+        .check_color(th::accent())
+        .padding(5.0)
+        .build_overlay(kit, out);
+    });
 }

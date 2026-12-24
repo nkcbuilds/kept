@@ -88,8 +88,20 @@ pub enum Modal {
     Smart { id: Option<String>, name: TextEdit, match_all: bool, rules: Vec<RuleDraft> },
     RenameTag { from: String, to: TextEdit },
     BatchRename { pattern: TextEdit },
+    /// A settings tab: one of the `tab` constants.
     Settings { tab: u8 },
     Confirm { title: String, body: String, action: ConfirmAction },
+}
+
+/// The settings tabs, in the order the dialog shows them.
+pub mod tab {
+    pub const GENERAL: u8 = 0;
+    pub const CAPTURE: u8 = 1;
+    pub const PLUGINS: u8 = 2;
+    pub const EXTENSION: u8 = 3;
+    pub const AGENTS: u8 = 4;
+    pub const ABOUT: u8 = 5;
+    pub const NAMES: [&str; 6] = ["General", "Capture", "Plugins", "Extension", "Agents", "About"];
 }
 
 #[derive(Clone)]
@@ -179,6 +191,8 @@ pub struct State {
     pub focused: Option<Field>,
     pub modal: Option<Modal>,
     pub popover: Option<Popover>,
+    /// The open pop-up or context menu, drawn by [`overlay::menu`].
+    pub menu: Option<rune::PopupMenuRequest>,
     pub hex: TextEdit,
     pub quick: Option<QuickLook>,
     pub toasts: Vec<Toast>,
@@ -232,6 +246,7 @@ impl State {
             focused: None,
             modal: None,
             popover: None,
+            menu: None,
             hex: TextEdit::default(),
             quick: None,
             toasts: Vec::new(),
@@ -457,7 +472,7 @@ impl State {
         }
         if let Some(img) = c.image() {
             let png = img.png().to_vec();
-            let r = self.store.edit(|lib| lib.add_bytes(&png, Some("Pasted image.png"), Some("image/png"), &opts));
+            let r = self.store.add_bytes(&png, Some("Pasted image.png"), Some("image/png"), &opts);
             if let Ok(id) = r {
                 self.store.process(&id);
                 self.select_only(&id);
@@ -646,9 +661,9 @@ pub fn run() {
                 s.layout = Layout::List;
                 scene_selected(s);
             }),
-            ("settings-capture", |s| s.modal = Some(Modal::Settings { tab: 1 })),
-            ("settings-plugins", |s| s.modal = Some(Modal::Settings { tab: 2 })),
-            ("settings-about", |s| s.modal = Some(Modal::Settings { tab: 5 })),
+            ("settings-capture", |s| s.modal = Some(Modal::Settings { tab: tab::CAPTURE })),
+            ("settings-plugins", |s| s.modal = Some(Modal::Settings { tab: tab::PLUGINS })),
+            ("settings-about", |s| s.modal = Some(Modal::Settings { tab: tab::ABOUT })),
             ("rename", |s| {
                 let (list, _) = s.list();
                 s.selection = list.iter().take(3).cloned().collect();
@@ -656,10 +671,10 @@ pub fn run() {
             }),
             ("settings", |s| {
                 s.login = Some(true);
-                s.modal = Some(Modal::Settings { tab: 0 });
+                s.modal = Some(Modal::Settings { tab: tab::GENERAL });
             }),
-            ("settings-extension", |s| s.modal = Some(Modal::Settings { tab: 3 })),
-            ("settings-agents", |s| s.modal = Some(Modal::Settings { tab: 4 })),
+            ("settings-extension", |s| s.modal = Some(Modal::Settings { tab: tab::EXTENSION })),
+            ("settings-agents", |s| s.modal = Some(Modal::Settings { tab: tab::AGENTS })),
             ("smart", |s| actions::open_smart_editor(s, None)),
             ("addlink", |s| actions::open_add_link(s)),
             ("multi", |s| {
@@ -698,6 +713,9 @@ pub fn run() {
     };
     let mut app = App::new(spec)
         .titlebar(Titlebar::new(theme::TITLEBAR_H))
+        // Menus are drawn in the window, in Kept's own style, rather than by the system.
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut State, req, _| s.menu = Some(req))
         .centered()
         .args(std::env::args().skip(1).filter(|a| a != crate::tray::HIDDEN_FLAG));
     if !headless {
