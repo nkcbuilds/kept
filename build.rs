@@ -1,10 +1,46 @@
 //! Embeds Kept's icon and version details in kept.exe on Windows, for Explorer, the taskbar,
-//! Task Manager and the Startup apps list.
+//! Task Manager and the Startup apps list, and bundles the browser extension and the built-in
+//! plugins so that kept.exe on its own can install all of Kept.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Every file under `dir`, as paths relative to the crate.
+fn files(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name().to_string_lossy().to_string();
+        let path = e.path();
+        let rel = format!("{rel}/{name}");
+        if path.is_dir() {
+            files(&path, &rel, out);
+        } else {
+            out.push((rel, path));
+        }
+    }
+}
+
+/// `bundle.rs`: `pub static FILES: &[(&str, &[u8])]` with the extension and plugins.
+fn bundle() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut list = Vec::new();
+    for dir in ["extension", "plugins"] {
+        println!("cargo:rerun-if-changed={dir}");
+        files(&root.join(dir), dir, &mut list);
+    }
+    let mut src = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in &list {
+        println!("cargo:rerun-if-changed={}", path.display());
+        src += &format!("    ({rel:?}, include_bytes!({:?})),\n", path.to_string_lossy());
+    }
+    src += "];\n";
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("bundle.rs"), src).unwrap();
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/kept.ico");
+    bundle();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

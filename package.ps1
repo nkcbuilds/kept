@@ -1,6 +1,8 @@
 # Builds Kept in release mode and lays it out in dist\Kept:
 #   kept.exe, Install Kept.cmd, extension\ (load unpacked, or submit the zip to a browser
 #   store), plugins\ and README.md.
+# Also makes dist\Kept-Setup.exe, the one-file installer people download: kept.exe carries the
+# extension and plugins inside it and installs itself when it's named Kept-Setup.exe.
 # Pass -Zip to also make dist\Kept-<version>-windows-x64.zip (the file Kept's updater looks for
 # on a GitHub release) and dist\Kept-extension-<version>.zip (for the Chrome Web Store and Edge
 # Add-ons).
@@ -29,7 +31,8 @@ Set-Content -Path (Join-Path $out 'Install Kept.cmd') -Encoding ascii -Value @'
 rem Installs Kept for this Windows account (no admin needed) and starts it.
 "%~dp0kept.exe" install
 '@
-Write-Host "Packaged into $out"
+Copy-Item (Join-Path $target 'release\kept.exe') (Join-Path $PSScriptRoot 'dist\Kept-Setup.exe') -Force
+Write-Host "Packaged into $out, and dist\Kept-Setup.exe"
 
 if ($Zip) {
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value

@@ -1,8 +1,8 @@
 //! Installing, uninstalling and updating Kept, per user and without admin rights.
 //!
-//! `kept install` copies Kept (with its browser extension and plugins) into
+//! `kept install` copies Kept (with the browser extension and plugins bundled inside it) into
 //! `%LOCALAPPDATA%\Programs\Kept`, adds it to the Start menu and to Settings › Apps, and starts
-//! the installed copy. `kept uninstall` takes all of that away again; libraries are never
+//! the installed copy. A copy of kept.exe named `Kept-Setup.exe` does the same when it's opened. `kept uninstall` takes all of that away again; libraries are never
 //! touched. Updates come from the GitHub releases of the Kept repository: a release's
 //! `Kept-<version>-windows-x64.zip` replaces the installed files, and the next start runs it.
 
@@ -61,14 +61,12 @@ pub fn install() -> Result<PathBuf, String> {
             let _ = std::fs::rename(&target, to.join("kept.old.exe"));
         }
         std::fs::copy(&exe, &target).map_err(|e| format!("couldn't copy kept.exe: {e}"))?;
-        for extra in ["extension", "plugins", "README.md", "LICENSE"] {
+        unblock(&target);
+        write_bundle(&to)?;
+        for extra in ["README.md", "LICENSE"] {
             let src = from.join(extra);
-            if src.exists() {
-                let dst = to.join(extra);
-                if src.is_dir() {
-                    let _ = std::fs::remove_dir_all(&dst);
-                }
-                copy_tree(&src, &dst).map_err(|e| format!("couldn't copy {extra}: {e}"))?;
+            if src.is_file() {
+                let _ = std::fs::copy(&src, to.join(extra));
             }
         }
     }
@@ -78,23 +76,54 @@ pub fn install() -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// A Start menu shortcut, made by Windows Script Host so Kept needs no COM code of its own.
+mod bundle {
+    include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
+}
+
+/// Write the browser extension and the built-in plugins that are bundled in kept.exe into `to`,
+/// replacing older copies.
+fn write_bundle(to: &Path) -> Result<(), String> {
+    for dir in ["extension", "plugins"] {
+        let _ = std::fs::remove_dir_all(to.join(dir));
+    }
+    for (rel, bytes) in bundle::FILES {
+        let dst = to.join(rel);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dst, bytes).map_err(|e| format!("couldn't write {rel}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Drop the "downloaded from the internet" mark that copying keeps, so Windows doesn't warn
+/// every time the installed Kept starts.
+fn unblock(file: &Path) {
+    let _ = std::fs::remove_file(format!("{}:Zone.Identifier", file.display()));
+}
+
+/// Whether this exe is the downloaded installer (`Kept-Setup.exe`, or a renamed copy such as
+/// `Kept-Setup (1).exe`) rather than Kept itself.
+pub fn is_setup_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .is_some_and(|s| s.contains("setup"))
+        && !is_installed_copy()
+}
+
+/// A Start menu shortcut.
 fn shortcut(link: &Path, target: &Path) -> Result<(), String> {
     if let Some(p) = link.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='Kept, your visual library';$s.Save()",
-        q(link),
-        q(target),
-        q(target.parent().unwrap_or(Path::new("."))),
-    );
-    let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    hide(&mut c);
-    let ok = c.status().map(|s| s.success()).unwrap_or(false);
-    if ok { Ok(()) } else { Err("couldn't add Kept to the Start menu".into()) }
+    crate::winshell::shortcut(link, target, "Kept, your visual library").map_err(|e| format!("couldn't add Kept to the Start menu: {e}"))
+}
+
+/// Whether the installed Kept is running (Windows won't let a running exe be opened for writing).
+pub fn installed_is_running() -> bool {
+    let exe = install_dir().join("kept.exe");
+    exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err()
 }
 
 fn register_uninstall(exe: &Path) -> Result<(), String> {
@@ -240,6 +269,7 @@ pub fn apply(rel: &Release) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("couldn't put the new Kept in place: {e}"));
     }
+    unblock(&exe);
     for extra in ["extension", "plugins", "README.md", "LICENSE"] {
         let src = root.join(extra);
         if src.exists() {

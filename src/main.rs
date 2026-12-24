@@ -3,7 +3,8 @@
 //! `kept` opens the app; `kept --hidden` starts it in the tray (how Windows starts it at sign-in);
 //! `kept mcp` runs the MCP server for agents on stdio; `kept serve` runs the local API (for the
 //! browser extension and agents) without a window or tray icon. `kept install` and
-//! `kept uninstall` add Kept to (or take it from) this Windows account; `kept import-eagle
+//! `kept uninstall` add Kept to (or take it from) this Windows account, and so does opening
+//! kept.exe under the name `Kept-Setup.exe`; `kept import-eagle
 //! <path>` brings in an Eagle library.
 
 #![deny(unsafe_code)]
@@ -31,6 +32,9 @@ mod wincapture;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winmedia;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod winshell;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -102,7 +106,27 @@ fn main() {
                 }
             }
         }
+        None if install::is_setup_exe() => setup(),
         _ => ui::run(),
+    }
+}
+
+/// Kept-Setup.exe: install Kept for this account and open it, or say what went wrong.
+fn setup() {
+    let version = env!("CARGO_PKG_VERSION");
+    let was_running = install::installed_is_running();
+    match install::install() {
+        Ok(_) if was_running => winshell::message(
+            "Kept",
+            &format!("Kept {version} is installed.\n\nKept is still open, so quit it from its tray icon and open it again to use the new version."),
+            false,
+        ),
+        Ok(exe) => {
+            if let Err(e) = std::process::Command::new(&exe).spawn() {
+                winshell::message("Kept", &format!("Kept {version} is installed, but it couldn't be opened: {e}\n\nOpen it from the Start menu."), true);
+            }
+        }
+        Err(e) => winshell::message("Kept Setup", &format!("Kept couldn't be installed.\n\n{e}"), true),
     }
 }
 

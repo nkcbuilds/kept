@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nkcbuilds/kept/releases/latest"><img src="docs/download.svg" alt="Download Kept for Windows" height="52"></a>
+  <a href="https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe"><img src="docs/download.svg" alt="Download Kept for Windows" height="52"></a>
 </p>
 
 <p align="center"><sub>Free · Windows 10 and 11 · No account · Your files stay on your PC</sub></p>
@@ -62,7 +62,7 @@ Settings → Agents shows the exact line for your PC. Scripts can use the local 
 
 ## Fast with huge libraries
 
-Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smooth with **100,000 items**, starts in a moment, downloads at about 25 MB, and uses no CPU while it waits in the tray.
+Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smooth with **100,000 items**, starts in a moment, and uses no CPU while it waits in the tray.
 
 ## Coming from Eagle?
 
@@ -78,8 +78,8 @@ Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smo
 
 ## Get started
 
-1. [Download Kept](https://github.com/nkcbuilds/kept/releases/latest) (`Kept-<version>-windows-x64.zip`) and unzip it.
-2. Run **Install Kept.cmd**. It needs no admin rights, and you can uninstall from Windows Settings → Apps.
+1. [Download **Kept-Setup.exe**](https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe) and open it. Kept installs and opens in a few seconds, with no admin rights and nothing to click through. Uninstall it any time from Windows Settings → Apps.
+2. If Windows says it protected your PC, click **More info**, then **Run anyway**. Kept isn't code-signed yet, so Windows doesn't recognise it.
 3. Add the [browser extension](docs/extension.md) for Chrome, Edge, Brave or Arc.
 
 <details>

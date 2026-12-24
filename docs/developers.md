@@ -19,7 +19,7 @@ from GitHub at the revision pinned in `Cargo.toml`. A release build needs a few 
 
 ```powershell
 cargo build --release
-.\package.ps1 -Zip     # dist\Kept, plus the app and extension zips
+.\package.ps1 -Zip     # dist\Kept-Setup.exe, dist\Kept, and the app and extension zips
 ```
 
 `cargo run` starts the app. Headless snapshots of the UI use the scenes listed by
@@ -131,5 +131,10 @@ git tag -a v0.3.1 -m "What changed"
 git push origin v0.3.1
 ```
 
-The workflow tests, packages and publishes `Kept-<version>-windows-x64.zip` (what the in-app
-updater downloads) and `Kept-extension-<version>.zip`.
+The workflow tests, packages and publishes `Kept-Setup.exe` (what people download),
+`Kept-<version>-windows-x64.zip` (what the in-app updater downloads) and
+`Kept-extension-<version>.zip` (for the browser stores).
+
+`Kept-Setup.exe` is kept.exe under another name. kept.exe carries the extension and plugins
+inside it, and when it is opened as `Kept-Setup.exe` it installs itself into
+`%LOCALAPPDATA%\Programs\Kept` and starts the installed copy.

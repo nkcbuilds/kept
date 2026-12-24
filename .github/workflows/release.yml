@@ -1,6 +1,6 @@
 # Push a tag like v0.3.1 (matching Cargo.toml's version) and this builds Kept on Windows, runs
-# the tests, packages it with package.ps1 and publishes a GitHub release with the app zip (the
-# file Kept's updater downloads) and the extension zip. The tag's message becomes the notes.
+# the tests, packages it with package.ps1 and publishes a GitHub release with Kept-Setup.exe
+# (what people download), the app zip (what Kept's updater downloads) and the extension zip. The tag's message becomes the notes.
 name: Release
 
 on:
@@ -44,4 +44,4 @@ jobs:
           $tag = "${{ github.ref_name }}"
           git tag -l --format='%(contents)' $tag | Out-File -Encoding utf8 notes.md
           if (-not (Get-Content notes.md -Raw).Trim()) { "Kept $v" | Out-File -Encoding utf8 notes.md }
-          gh release create $tag "dist/Kept-$v-windows-x64.zip" "dist/Kept-extension-$v.zip" --title "Kept $v" --notes-file notes.md
+          gh release create $tag "dist/Kept-Setup.exe" "dist/Kept-$v-windows-x64.zip" "dist/Kept-extension-$v.zip" --title "Kept $v" --notes-file notes.md
