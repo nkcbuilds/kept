@@ -194,11 +194,13 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(22.0)
                 .items_center()
                 .children(wave.map(|img| {
+                    // The waveform's own background colour around it, so bars never touch the edge.
                     el().w_full()
                         .h(300.0)
                         .radius(14.0)
-                        .clip_rounded(14.0)
-                        .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                        .fill(Color::srgb(0x1d1d1f))
+                        .padding(28.0)
+                        .child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill))
                 }))
                 .child(
                     row()

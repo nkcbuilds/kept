@@ -470,7 +470,7 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
     if n > 1 {
         menu = menu.item(PopupItem::new("rename", format!("Rename {n} items…")));
     }
-    if n == 1 && !first.dhash.is_empty() && first.dhash != "-" {
+    if n == 1 && crate::media::dhash_distance(&first.dhash, &first.dhash).is_some() {
         menu = menu.item(PopupItem::new("similar", "Find similar"));
     }
     if n == 1 && first.thumb.is_some() && first.kind != Kind::Note {

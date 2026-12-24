@@ -571,6 +571,14 @@ fn scene_kind(s: &mut State, kind: Kind) {
     }
 }
 
+fn scene_quick(s: &mut State, pick: fn(&crate::model::Item) -> bool) {
+    let id = s.store.lock().data.items.iter().find(|it| pick(it)).map(|it| it.id.clone());
+    if let Some(id) = id {
+        s.select_only(&id);
+        actions::open_quick(s, &id);
+    }
+}
+
 pub fn run() {
     let headless = rune::is_headless();
     if !headless && !rune::single_instance("cool.kept.app") {
@@ -658,6 +666,18 @@ pub fn run() {
                 scene_selected(s);
             }),
             ("zoom", |s| s.popover = Some(Popover::Zoom)),
+            ("duplicates", |s| {
+                s.set_view(View::Duplicates);
+                scene_selected(s);
+            }),
+            ("similar", |s| {
+                let id = s.store.lock().data.items.iter().find(|it| it.kind == Kind::Image && it.dhash.len() == 16).map(|it| it.id.clone());
+                if let Some(id) = id {
+                    actions::find_similar(s, &id);
+                }
+            }),
+            ("ql-audio", |s| scene_quick(s, |it| it.kind == Kind::Audio)),
+            ("ql-pdf", |s| scene_quick(s, |it| it.ext == "pdf")),
             ("folder", |s| {
                 let id = s.store.lock().data.folders.iter().find(|f| f.name == "Websites").map(|f| f.id.clone());
                 if let Some(id) = id {

@@ -154,6 +154,10 @@ pub fn dhash_of(img: &DynamicImage) -> String {
 /// Bits that differ between two difference hashes; `None` when either is missing.
 pub fn dhash_distance(a: &str, b: &str) -> Option<u32> {
     let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
+    // All zeros is a flat picture hashed by 0.3.0 before flat ones were left out.
+    if a == 0 || b == 0 {
+        return None;
+    }
     Some((a ^ b).count_ones())
 }
 

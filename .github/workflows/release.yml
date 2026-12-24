@@ -1,0 +1,47 @@
+# Push a tag like v0.3.1 (matching Cargo.toml's version) and this builds Kept on Windows, runs
+# the tests, packages it with package.ps1 and publishes a GitHub release with the app zip (the
+# file Kept's updater downloads) and the extension zip. The tag's message becomes the notes.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag matches Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match version $v in Cargo.toml" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build and package
+        shell: powershell
+        run: .\package.ps1 -Zip
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $tag = "${{ github.ref_name }}"
+          git tag -l --format='%(contents)' $tag | Out-File -Encoding utf8 notes.md
+          if (-not (Get-Content notes.md -Raw).Trim()) { "Kept $v" | Out-File -Encoding utf8 notes.md }
+          gh release create $tag "dist/Kept-$v-windows-x64.zip" "dist/Kept-extension-$v.zip" --title "Kept $v" --notes-file notes.md

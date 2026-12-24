@@ -92,7 +92,9 @@ through MCP or a local HTTP API.
 
 Download `Kept-<version>-windows-x64.zip` from the [releases](https://github.com/nkcbuilds/kept/releases), unzip it, and run **Install Kept.cmd**. Kept installs for your Windows account only (no admin rights) in `%LOCALAPPDATA%\Programs\Kept`, and appears in the Start menu and in Settings → Apps, where you can uninstall it. Your libraries are never touched by installing, updating or uninstalling.
 
-Kept checks GitHub for a new release once a day (Settings → About). It never installs one without you.
+Kept checks GitHub for a new release once a day (Settings → About), or run `kept update`. It never installs one without you.
+
+Releases are built by GitHub Actions: bump `version` in `Cargo.toml`, commit, then push a tag such as `v0.3.1` with the release notes as its message (`git tag -a v0.3.1 -m "…"`).
 
 ## Build
 
