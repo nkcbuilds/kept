@@ -51,6 +51,8 @@ pub struct GridRow {
     pub cells: Vec<Slot>,
     /// Masonry: how many of `cells` (in order) fall in each column.
     pub columns: Vec<usize>,
+    /// Masonry: extra space between the tiles of each column, so columns end together.
+    pub pads: Vec<f32>,
 }
 
 pub struct GridModel {
@@ -139,7 +141,7 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                         lc.w += extra;
                     }
                 }
-                rows.push(GridRow { h: h.floor(), cells, columns: Vec::new() });
+                rows.push(GridRow { h: h.floor(), cells, columns: Vec::new(), pads: Vec::new() });
                 cur.clear();
                 *sum = 0.0;
             };
@@ -159,16 +161,18 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
             let size = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             for chunk in list.chunks(cols) {
                 let cells = chunk.iter().filter_map(|id| cell_of(id, size)).collect();
-                rows.push(GridRow { h: size, cells, columns: Vec::new() });
+                rows.push(GridRow { h: size, cells, columns: Vec::new(), pads: Vec::new() });
             }
         }
         Layout::Masonry => {
-            // Columns, each tile at its own height, built in bands of a few tiles per column so
-            // the grid stays virtualised. Inside a band each tile goes to the shortest column;
-            // the columns are then evened out (a gentle crop) so bands meet without gaps.
+            // Columns, each tile at its own height, built in bands so the grid stays virtualised.
+            // Inside a band each tile goes to the shortest column; then the columns are evened
+            // out so bands meet without a ragged edge: each column scales by at most 10% (a
+            // centred crop too small to notice) and any difference left goes into its gaps, never
+            // into cropping one tile. Ten tiles a column keeps the differences small.
             let cols = (((w + gap) / (target * 1.25 + gap)).floor() as usize).max(1);
             let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-            let per_band = cols * 5;
+            let per_band = cols * 10;
             let n_bands = list.len().div_ceil(per_band);
             for (b, chunk) in list.chunks(per_band).enumerate() {
                 let last = b + 1 == n_bands;
@@ -184,31 +188,39 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                 let band = heights.iter().cloned().fold(0.0f32, f32::max) - gap;
                 let mut cells = Vec::new();
                 let mut lens = Vec::new();
+                let mut pads = Vec::new();
                 for col_items in &columns {
+                    let n = col_items.len();
                     let total: f32 = col_items.iter().map(|(_, h)| h).sum();
-                    let gaps = gap * (col_items.len() as f32 - 1.0).max(0.0);
-                    let k = if last || total <= 0.0 { 1.0 } else { ((band - gaps) / total).max(0.5) };
-                    let mut used = 0.0;
-                    for (i, (id, h)) in col_items.iter().enumerate() {
-                        let mut hh = (h * k).floor();
-                        if !last && i + 1 == col_items.len() {
-                            hh = (band - gaps - used).max(20.0); // end flush with the band
+                    let gaps = gap * (n as f32 - 1.0).max(0.0);
+                    let k = if last || total <= 0.0 { 1.0 } else { ((band - gaps) / total).clamp(0.9, 1.1) };
+                    let mut heights: Vec<f32> = col_items.iter().map(|(_, h)| (h * k).floor()).collect();
+                    // What scaling couldn't take up: rounding goes to the last tile, the rest
+                    // widens the gaps a little (ending flush whenever the band has room).
+                    let mut extra = if last { 0.0 } else { band - gaps - heights.iter().sum::<f32>() };
+                    if extra.abs() < n as f32 + 1.0 {
+                        if let Some(h) = heights.last_mut() {
+                            *h += extra;
                         }
-                        used += hh;
+                        extra = 0.0;
+                    }
+                    let pad = if n > 1 { (extra / (n as f32 - 1.0)).max(0.0) } else { 0.0 };
+                    for ((id, _), hh) in col_items.iter().zip(heights) {
                         if let Some(mut c) = cell_of(id, cw) {
-                            c.h = hh;
+                            c.h = hh.max(20.0);
                             cells.push(c);
                         }
                     }
-                    lens.push(col_items.len());
+                    lens.push(n);
+                    pads.push(pad.floor());
                 }
-                rows.push(GridRow { h: band.max(0.0), cells, columns: lens });
+                rows.push(GridRow { h: band.max(0.0), cells, columns: lens, pads });
             }
         }
         Layout::List => {
             for id in list {
                 if let Some(c) = cell_of(id, w) {
-                    rows.push(GridRow { h: LIST_ROW_H, cells: vec![c], columns: Vec::new() });
+                    rows.push(GridRow { h: LIST_ROW_H, cells: vec![c], columns: Vec::new(), pads: Vec::new() });
                 }
             }
         }
@@ -328,8 +340,8 @@ fn grid_row(s: &State, r: &GridRow, layout: Layout, labels: bool) -> El {
         Layout::Masonry => {
             let mut out = row().w_full().gap(th::GAP).pb(th::GAP).items_start();
             let mut i = 0;
-            for &n in &r.columns {
-                let mut column = col().gap(th::GAP);
+            for (ci, &n) in r.columns.iter().enumerate() {
+                let mut column = col().gap(th::GAP + r.pads.get(ci).copied().unwrap_or(0.0));
                 for c in cells.iter().skip(i).take(n) {
                     column = column.child(tile(s, c, c.h, layout, labels));
                 }
@@ -411,7 +423,7 @@ fn list_row(s: &State, c: &Cell) -> El {
         .child(cell(kind, 64.0))
         .child(cell(dims, 96.0))
         .child(cell(size, 72.0))
-        .child(text(stars).font(th::SMALL).color(th::accent()).w(70.0).single_line())
+        .child(text(stars).font(th::SMALL).color(th::accent()).w(84.0).single_line())
         .child(cell(crate::library::short_date(c.added), 84.0))
         .on_press(move |s: &mut State, tx: &mut Tx| actions::click_item(s, &id1, tx.mods()))
         .on_double_press(move |s: &mut State| actions::open_quick(s, &id2))
@@ -464,7 +476,7 @@ fn list_header(s: &State) -> El {
         .child(head(SortKey::Kind, "Type", Some(64.0)))
         .child(head(SortKey::Dimensions, "Dimensions", Some(96.0)))
         .child(head(SortKey::Size, "Size", Some(72.0)))
-        .child(head(SortKey::Rating, "Rating", Some(70.0)))
+        .child(head(SortKey::Rating, "Rating", Some(84.0)))
         .child(head(SortKey::Added, "Added", Some(84.0)));
     row().key("list-header").w_full().pl(PAD).pr(PAD + SCROLLBAR).pt(2.0).pb(4.0).child(cols)
 }

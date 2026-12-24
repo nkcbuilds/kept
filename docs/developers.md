@@ -1,0 +1,135 @@
+# Kept for developers
+
+Kept is written in Rust on the [Rune](https://github.com/anomalyco/rune) GPU UI framework. This page
+covers building it, connecting agents, writing plugins, the local HTTP API and releases.
+
+- [Build](#build)
+- [Command line](#command-line)
+- [Agents (MCP)](#agents-mcp)
+- [Plugins](#plugins)
+- [HTTP API](#http-api)
+- [Configuration](#configuration)
+- [Releases](#releases)
+
+## Build
+
+You need Windows 10 or 11, the Rust toolchain from `rust-toolchain.toml` (rustup installs it),
+and the MSVC build tools with a Windows SDK, whose `rc.exe` embeds the icon. Cargo fetches Rune
+from GitHub at the revision pinned in `Cargo.toml`. A release build needs a few GB for `target\`.
+
+```powershell
+cargo build --release
+.\package.ps1 -Zip     # dist\Kept, plus the app and extension zips
+```
+
+`cargo run` starts the app. Headless snapshots of the UI use the scenes listed by
+`kept --list-scenes` (build with `--features snap` for release snapshots):
+
+```powershell
+$env:KEPT_LIBRARY = "C:\path\to\a\library"
+kept.exe --snap out.png --scene masonry --settle --size 1380x860
+```
+
+## Command line
+
+| Command | |
+| --- | --- |
+| `kept` | Start the app (or bring the running one forward) |
+| `kept --hidden` | Start in the tray with no window |
+| `kept serve` | The API and media workers with no window, for scripts and servers |
+| `kept mcp` | MCP server on stdio |
+| `kept capture screen` / `kept capture clipboard` | Save the screen or the clipboard's image |
+| `kept import-eagle <path>` | Import an Eagle `.library` (with Kept closed) |
+| `kept install` / `kept uninstall` | Install for this Windows account, or remove it |
+| `kept update` | Install the latest release |
+
+## Agents (MCP)
+
+Claude Code:
+
+```powershell
+claude mcp add kept -- "C:\path\to\Kept\kept.exe" mcp
+```
+
+Any MCP client:
+
+```json
+{ "mcpServers": { "kept": { "command": "C:\\path\\to\\Kept\\kept.exe", "args": ["mcp"] } } }
+```
+
+Settings → Agents in the app shows both with the right path filled in. The MCP server talks to
+the running app, or opens the library itself when the app is closed. Its tools:
+
+- `search_library`, `get_item` (can return the image itself), `find_similar`, `list_duplicates`
+- `add_comment`
+- `list_folders`, `list_tags`, `list_smart_folders`
+- `save_link`, `save_image`, `save_note`
+- `update_item`, `create_folder`, `trash_item`
+
+## Plugins
+
+Kept looks for plugins in `plugins\` beside `kept.exe` and in `%APPDATA%\Kept\plugins`. A plugin
+is a folder with a `plugin.json` and a script:
+
+```json
+{
+  "name": "Copy as Markdown",
+  "description": "Copies the selection as Markdown.",
+  "run": "powershell",
+  "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "main.ps1"],
+  "for": "items",
+  "toast": true
+}
+```
+
+Kept runs `run` with `args` in the plugin's folder, with no console window. The selected items
+arrive as a JSON array on stdin, in the same shape the API returns. The environment carries
+`KEPT_API`, `KEPT_LIBRARY`, `KEPT_ITEMS` (ids) and `KEPT_FILES` (paths, one per line). With
+`"toast": true` the last line the plugin prints shows in the window. `"for": "library"` makes a
+plugin that needs no selection. See the three in [`plugins/`](../plugins).
+
+## HTTP API
+
+The app listens on `http://127.0.0.1:47821/api` (or the next free port of the four after it). It
+accepts local tools and browser extensions, never ordinary web pages.
+
+| Method | Path | |
+| --- | --- | --- |
+| GET | `/api/ping` | app, version, library, item count |
+| GET | `/api/items` | `q`, `type`, `tag`, `rating`, `color`, `folder`, `smart`, `similar` (an item id), `duplicates=1`, `sort`, `order`, `limit`, `offset` |
+| GET | `/api/items/:id` | one item, with absolute `file` and `thumbnail` paths |
+| GET | `/api/items/:id/thumbnail` | the thumbnail image |
+| PATCH | `/api/items/:id` | `name`, `description`, `notes`, `url`, `rating`, `tags`, `addTags`, `removeTags`, `folders`, `addFolders`, `removeFolders` |
+| DELETE | `/api/items/:id` | move to trash |
+| POST | `/api/items/:id/comments` | `text`, and an optional area `x`, `y`, `w`, `h` in fractions of the picture |
+| DELETE | `/api/items/:id/comments/:comment` | |
+| GET | `/api/folders`, `/api/smart-folders`, `/api/tags` | |
+| POST | `/api/folders` | `name`, `parent`, `autoTags`, `description` |
+| POST | `/api/save` | `kind`: `image`, `video` or `file` (with `data` as base64, `srcUrl` or `path`), `page` or `link` (with `url` and an optional `screenshot`), or `note` (with `text`). Optional for every kind: `name`, `description`, `tags`, `folders`, `rating`. |
+| POST | `/api/import` | `paths`: files or folders on this PC; optional `allowDuplicate` |
+
+## Configuration
+
+| Variable | |
+| --- | --- |
+| `KEPT_LIBRARY` | library folder to open (overrides the saved choice) |
+| `KEPT_CONFIG_DIR` | where `settings.json` lives (default `%APPDATA%\Kept`) |
+| `KEPT_TIMING` | log query, layout and save timings to stderr |
+| `KEPT_DEBUG` | log global shortcut registration and captures |
+| `KEPT_UPDATE_FEED` | a release feed in GitHub's format, to test updates |
+
+A library is plain files: `files\`, `thumbs\` and `library.json`. The default is
+`Documents\Kept Library`.
+
+## Releases
+
+GitHub Actions builds releases ([`.github/workflows/release.yml`](../.github/workflows/release.yml)).
+Bump `version` in `Cargo.toml`, commit, and push a tag with the release notes as its message:
+
+```powershell
+git tag -a v0.3.1 -m "What changed"
+git push origin v0.3.1
+```
+
+The workflow tests, packages and publishes `Kept-<version>-windows-x64.zip` (what the in-app
+updater downloads) and `Kept-extension-<version>.zip`.

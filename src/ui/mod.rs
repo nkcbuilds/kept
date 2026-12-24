@@ -613,6 +613,15 @@ pub fn run() {
                 }
             }),
             ("comments", |s| {
+                // An item that already has comments, or else the first picture with two made up.
+                let commented = s.store.lock().data.items.iter().find(|it| !it.annotations.is_empty()).map(|it| it.id.clone());
+                if let Some(id) = commented {
+                    s.select_only(&id);
+                    let mut q = QuickLook::new(id, None);
+                    q.comments = true;
+                    s.quick = Some(q);
+                    return;
+                }
                 scene_selected(s);
                 if let Some(id) = s.selection.first().cloned() {
                     s.store.edit(|lib| {

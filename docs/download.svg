@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60" role="img" aria-label="Download for Windows">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd23f"/>
+      <stop offset="1" stop-color="#ff9f0a"/>
+    </linearGradient>
+  </defs>
+  <rect width="300" height="60" rx="14" fill="url(#g)"/>
+  <g fill="none" stroke="#1b1b1b" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 19v18m-7-7 7 7 7-7"/>
+    <path d="M30 42h20"/>
+  </g>
+  <text x="64" y="37.5" fill="#1b1b1b" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="19" font-weight="650">Download for Windows</text>
+</svg>
