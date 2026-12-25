@@ -100,8 +100,9 @@ async function whereTo(extra = {}) {
 
 // A small JPEG of a screenshot for the toast and the popup preview.
 async function thumbOf(dataUrl, width = 120) {
+  let bmp = null;
   try {
-    const bmp = await bitmapOf(dataUrl);
+    bmp = await bitmapOf(dataUrl);
     const w = Math.min(width, bmp.width);
     const h = Math.max(1, Math.round((bmp.height * w) / bmp.width));
     const c = new OffscreenCanvas(w, h);
@@ -111,6 +112,8 @@ async function thumbOf(dataUrl, width = 120) {
     return blobToDataUrl(await c.convertToBlob({ type: 'image/jpeg', quality: 0.82 }));
   } catch {
     return '';
+  } finally {
+    if (bmp) bmp.close();
   }
 }
 
@@ -127,13 +130,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // captureVisibleTab is rate-limited to two calls a second.
 let lastCapture = 0;
-async function captureTab(tab) {
+async function captureTab(tab, format = 'png', quality = 90) {
   const wait = lastCapture + 560 - Date.now();
   if (wait > 0) await sleep(wait);
   await tell(tab.id, { type: 'kept-hide-ui', on: true });
   try {
     lastCapture = Date.now();
-    return await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    const opts = format === 'jpeg' ? { format: 'jpeg', quality } : { format: 'png' };
+    return await chrome.tabs.captureVisibleTab(tab.windowId, opts);
   } finally {
     await tell(tab.id, { type: 'kept-hide-ui', on: false });
   }
@@ -145,14 +149,18 @@ async function bitmapOf(dataUrl) {
 
 async function cropDataUrl(dataUrl, rect, dpr) {
   const bmp = await bitmapOf(dataUrl);
-  const sx = Math.max(0, Math.round(rect.x * dpr));
-  const sy = Math.max(0, Math.round(rect.y * dpr));
-  const sw = Math.min(bmp.width - sx, Math.round(rect.w * dpr));
-  const sh = Math.min(bmp.height - sy, Math.round(rect.h * dpr));
-  if (sw < 4 || sh < 4) throw new Error('Selection is too small');
-  const c = new OffscreenCanvas(sw, sh);
-  c.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
-  return blobToDataUrl(await c.convertToBlob({ type: 'image/png' }));
+  try {
+    const sx = Math.max(0, Math.round(rect.x * dpr));
+    const sy = Math.max(0, Math.round(rect.y * dpr));
+    const sw = Math.min(bmp.width - sx, Math.round(rect.w * dpr));
+    const sh = Math.min(bmp.height - sy, Math.round(rect.h * dpr));
+    if (sw < 4 || sh < 4) throw new Error('Selection is too small');
+    const c = new OffscreenCanvas(sw, sh);
+    c.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+    return blobToDataUrl(await c.convertToBlob({ type: 'image/png' }));
+  } finally {
+    bmp.close();
+  }
 }
 
 // ---------- savers ----------
@@ -174,7 +182,8 @@ async function saveImage({ srcUrl, pageUrl, title, tabId, extra = {} }) {
   const r = await save(body);
   if (tabId != null) {
     const thumb = srcUrl.length < 200000 ? srcUrl : '';
-    await toast(tabId, `Saved to ${await whereTo(extra)}`, true, { sub: itemName(r), thumb });
+    const title = r.reused ? `Already in ${await whereTo(extra)}` : `Saved to ${await whereTo(extra)}`;
+    await toast(tabId, title, true, { sub: itemName(r), thumb });
   }
   return r;
 }
@@ -205,7 +214,8 @@ async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, extra = {} 
 async function savePage(tab, extra = {}) {
   extra = await withFolder(extra);
   const fresh = lastShot && lastShot.tabId === tab.id && lastShot.url === tab.url && Date.now() - lastShot.at < 20000;
-  const screenshot = fresh ? lastShot.data : await captureTab(tab);
+  // Page bookmarks only use the screenshot as a thumbnail, so JPEG is 5-8x faster and smaller.
+  const screenshot = fresh ? lastShot.data : await captureTab(tab, 'jpeg', 90);
   lastShot = null;
   const r = await save({ kind: 'page', url: tab.url, title: extra.title || tab.title, screenshot, ...extra });
   await toast(tab.id, `Saved to ${await whereTo(extra)}`, true, { sub: itemName(r), thumb: await thumbOf(screenshot) });
@@ -263,21 +273,25 @@ async function captureFull(tab, extra = {}) {
       first = false;
       await sleep(150); // let lazy images and sticky bars settle
       const bmp = await bitmapOf(await captureTab(tab));
-      if (!canvas) {
-        scale = bmp.width / m.width;
-        total = Math.min(m.height, Math.floor(MAX_PX / scale));
-        canvas = new OffscreenCanvas(bmp.width, Math.round(total * scale));
-        ctx = canvas.getContext('2d');
+      try {
+        if (!canvas) {
+          scale = bmp.width / m.width;
+          total = Math.min(m.height, Math.floor(MAX_PX / scale));
+          canvas = new OffscreenCanvas(bmp.width, Math.round(total * scale));
+          ctx = canvas.getContext('2d');
+        }
+        const realY = at ? at.y : y;
+        const viewH = bmp.height / scale;
+        const keep = Math.min(viewH, total - realY);
+        if (keep > 0) {
+          const h = Math.round(keep * scale);
+          ctx.drawImage(bmp, 0, 0, bmp.width, h, 0, Math.round(realY * scale), bmp.width, h);
+        }
+        if (realY + viewH >= total || (at && at.y < y)) break;
+        y = realY + viewH;
+      } finally {
+        bmp.close();
       }
-      const realY = at ? at.y : y;
-      const viewH = bmp.height / scale;
-      const keep = Math.min(viewH, total - realY);
-      if (keep > 0) {
-        const h = Math.round(keep * scale);
-        ctx.drawImage(bmp, 0, 0, bmp.width, h, 0, Math.round(realY * scale), bmp.width, h);
-      }
-      if (realY + viewH >= total || (at && at.y < y)) break;
-      y = realY + viewH;
     }
   } finally {
     await tell(tab.id, { type: 'kept-full-end' });
@@ -290,16 +304,24 @@ async function batchSave(tab, items, extra = {}) {
   extra = await withFolder(extra);
   let ok = 0;
   let failed = 0;
-  for (const [i, it] of items.entries()) {
-    await tell(tab.id, { type: 'kept-progress', done: i, total: items.length });
-    try {
-      await saveImage({ srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, tabId: null, extra });
-      ok++;
-    } catch {
-      failed++;
+  let done = 0;
+  let next = 0;
+  const concurrency = Math.min(4, items.length);
+  const worker = async () => {
+    while (next < items.length) {
+      const it = items[next++];
+      try {
+        await saveImage({ srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, tabId: null, extra });
+        ok++;
+      } catch {
+        failed++;
+      }
+      done++;
+      await tell(tab.id, { type: 'kept-progress', done, total: items.length });
     }
-  }
-  await tell(tab.id, { type: 'kept-progress', done: items.length, total: items.length });
+  };
+  await tell(tab.id, { type: 'kept-progress', done: 0, total: items.length });
+  await Promise.all(Array.from({ length: concurrency }, worker));
   const where = await whereTo(extra);
   if (failed) await toast(tab.id, `Saved ${ok} of ${ok + failed} images`, false, { sub: `${failed} couldn’t be downloaded` });
   else await toast(tab.id, `Saved to ${where}`, true, { sub: `${ok} image${ok === 1 ? '' : 's'}`, thumb: items[0] && items[0].src.length < 200000 ? items[0].src : '' });
@@ -409,9 +431,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'ping': {
         const base = await findApi();
         if (!base) return { ok: false };
-        const [ping, folders, tags] = await Promise.all([api('/ping'), loadFolders(), api('/tags')]);
+        const checkUrl = msg.url && /^https?:/.test(msg.url) ? api(`/items?url=${encodeURIComponent(msg.url)}`).catch(() => ({ items: [] })) : Promise.resolve({ items: [] });
+        const [ping, folders, tags, found] = await Promise.all([api('/ping'), loadFolders(), api('/tags'), checkUrl]);
         buildMenus();
-        return { ok: true, ping, folders, tags, settings: await settings() };
+        return { ok: true, ping, folders, tags, existing: (found && found.items) || [], settings: await settings() };
       }
       case 'folders':
         return folderCache.length ? folderCache : loadFolders();
@@ -419,7 +442,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // The popup's picture of the page; kept for a quick "Save page" right after.
         const t = await chrome.tabs.get(msg.tabId);
         if (!/^https?:/.test(t.url || '')) return null;
-        const data = await captureTab(t);
+        const data = await captureTab(t, 'jpeg', 90);
         lastShot = { tabId: t.id, url: t.url, data, at: Date.now() };
         return thumbOf(data, 720);
       }

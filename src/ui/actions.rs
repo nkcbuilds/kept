@@ -23,6 +23,7 @@ pub fn click_item(s: &mut State, id: &str, mods: Mods) {
         } else {
             s.selection.push(id.to_string());
         }
+        s.selection_changed();
         s.anchor = Some(id.to_string());
     } else if mods.shift
         && let Some(a) = s.anchor.clone()
@@ -34,6 +35,7 @@ pub fn click_item(s: &mut State, id: &str, mods: Mods) {
         };
         let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
         s.selection = list[lo..=hi].to_vec();
+        s.selection_changed();
     } else {
         s.select_only(id);
         return;
@@ -67,6 +69,7 @@ pub fn close_quick(s: &mut State) {
     {
         p.pause();
     }
+    s.evict_large_images();
 }
 
 fn step_quick(s: &mut State, delta: isize) {
@@ -94,16 +97,16 @@ fn move_selection(s: &mut State, dx: isize, dy: isize, tx: &mut Tx) {
         Some(i) => {
             let grid = s.cache.borrow().grid.clone();
             match grid.and_then(|g| {
-                let (r, c) = *g.pos.get(&list[i])?;
+                let (r, c) = g.find_pos(&list, &list[i])?;
                 let nr = (r as isize + dy).clamp(0, g.rows.len() as isize - 1) as usize;
                 let row = &g.rows[nr];
                 // The cell in the next row nearest the same x.
                 let x: f32 = g.rows[r].cells[..c].iter().map(|c| c.w + super::theme::GAP).sum::<f32>() + g.rows[r].cells[c].w / 2.0;
                 let mut acc = 0.0;
-                let mut best = row.cells.last()?.id.clone();
+                let mut best = list.get(row.cells.last()?.list_pos)?.clone();
                 for cell in &row.cells {
                     if x <= acc + cell.w + super::theme::GAP {
-                        best = cell.id.clone();
+                        best = list.get(cell.list_pos)?.clone();
                         break;
                     }
                     acc += cell.w + super::theme::GAP;
@@ -136,6 +139,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
                 s.popover = None;
             } else if !s.selection.is_empty() {
                 s.selection.clear();
+                s.selection_changed();
                 s.load_inspector();
             } else {
                 return false;
@@ -204,6 +208,7 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             'a' => {
                 let (list, _) = s.list();
                 s.selection = list.to_vec();
+                s.selection_changed();
                 s.ins.id = Some(String::new());
                 s.load_inspector();
                 true
@@ -235,6 +240,10 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             }
             'c' if !s.selection.is_empty() => {
                 copy_selected(s, tx);
+                true
+            }
+            'z' if !s.last_trashed.is_empty() => {
+                undo_trash(s, tx);
                 true
             }
             '=' | '+' => {
@@ -317,15 +326,38 @@ pub fn trash_selected(s: &mut State, tx: &mut Tx) {
     if ids.is_empty() {
         return;
     }
+    s.selection_changed();
     let n = ids.len();
+    s.last_trashed = ids.clone();
     s.store.edit(|lib| lib.trash(&ids));
     close_quick(s);
     s.load_inspector();
-    s.toast(format!("Moved {n} item{} to the trash", if n == 1 { "" } else { "s" }), tx);
+    s.toast(format!("Moved {n} item{} to the trash · Ctrl+Z to undo", if n == 1 { "" } else { "s" }), tx);
+}
+
+pub fn undo_trash(s: &mut State, tx: &mut Tx) {
+    let ids = std::mem::take(&mut s.last_trashed);
+    if ids.is_empty() {
+        return;
+    }
+    let still_trashed: Vec<String> = {
+        let lib = s.store.lock();
+        ids.into_iter().filter(|id| lib.get(id).is_some_and(|it| !it.is_live())).collect()
+    };
+    if still_trashed.is_empty() {
+        return;
+    }
+    let n = still_trashed.len();
+    s.store.edit(|lib| lib.restore(&still_trashed));
+    s.selection = still_trashed;
+    s.selection_changed();
+    s.load_inspector();
+    s.toast(format!("Restored {n} item{}", if n == 1 { "" } else { "s" }), tx);
 }
 
 pub fn restore_selected(s: &mut State, tx: &mut Tx) {
     let ids = std::mem::take(&mut s.selection);
+    s.selection_changed();
     let n = ids.len();
     s.store.edit(|lib| lib.restore(&ids));
     s.load_inspector();
@@ -338,12 +370,19 @@ fn selected_files(s: &State) -> Vec<PathBuf> {
 }
 
 pub fn open_selected(s: &mut State, tx: &mut Tx) {
-    let items = s.selected_items();
-    for it in items.iter().take(8) {
-        if let Some(p) = s.store.lock().file_path(it) {
+    let targets: Vec<(Option<PathBuf>, String)> = {
+        let lib = s.store.lock();
+        s.selection
+            .iter()
+            .take(8)
+            .filter_map(|id| lib.get(id).map(|it| (lib.file_path(it), it.url.clone())))
+            .collect()
+    };
+    for (file, url) in targets {
+        if let Some(p) = file {
             let _ = tx.open_path(p);
-        } else if !it.url.is_empty() {
-            let _ = tx.open_url(&it.url);
+        } else if !url.is_empty() {
+            let _ = tx.open_url(&url);
         }
     }
 }
@@ -355,8 +394,7 @@ pub fn reveal_selected(s: &mut State, tx: &mut Tx) {
 }
 
 pub fn copy_selected(s: &mut State, tx: &mut Tx) {
-    let items = s.selected_items();
-    let Some(first) = items.first() else { return };
+    let Some(first) = s.first_selected_item() else { return };
     let files = selected_files(s);
     if files.is_empty() {
         let text = match first.kind {
@@ -367,16 +405,40 @@ pub fn copy_selected(s: &mut State, tx: &mut Tx) {
         s.toast("Copied", tx);
         return;
     }
-    let mut c = ClipboardContent::new(files.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n"))
-        .with_files(files.clone());
-    if first.kind == Kind::Image
-        && let Some(png) = to_png(&files[0])
-        && let Some(img) = ClipboardImage::from_png(png)
-    {
-        c = c.with_image(img);
+    let text = files.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n");
+    let msg = if files.len() == 1 { "Copied".to_string() } else { format!("Copied {} files", files.len()) };
+    // Non-images and already-PNG files copy immediately; converting a large JPEG/WebP to PNG
+    // runs off the UI thread so Ctrl+C never stalls the window.
+    if first.kind != Kind::Image {
+        tx.copy_rich(ClipboardContent::new(text).with_files(files));
+        s.toast(msg, tx);
+        return;
     }
-    tx.copy_rich(c);
-    s.toast(if files.len() == 1 { "Copied".to_string() } else { format!("Copied {} files", files.len()) }, tx);
+    let Some(handle) = s.handle.clone() else {
+        let mut c = ClipboardContent::new(text).with_files(files.clone());
+        if let Some(png) = to_png(&files[0])
+            && let Some(img) = ClipboardImage::from_png(png)
+        {
+            c = c.with_image(img);
+        }
+        tx.copy_rich(c);
+        s.toast(msg, tx);
+        return;
+    };
+    let first_path = files[0].clone();
+    std::thread::spawn(move || {
+        let png = to_png(&first_path);
+        handle.update(move |s: &mut State, tx| {
+            let mut c = ClipboardContent::new(text).with_files(files);
+            if let Some(png) = png
+                && let Some(img) = ClipboardImage::from_png(png)
+            {
+                c = c.with_image(img);
+            }
+            tx.copy_rich(c);
+            s.toast(msg, tx);
+        });
+    });
 }
 
 fn to_png(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -384,6 +446,11 @@ fn to_png(path: &std::path::Path) -> Option<Vec<u8>> {
     if crate::library::sniff_ext(&bytes) == "png" {
         return Some(bytes);
     }
+    #[cfg(windows)]
+    let img = crate::wicimage::decode(crate::wicimage::Source::Bytes(&bytes), 4096)
+        .map(|d| d.img)
+        .or_else(|| image::load_from_memory(&bytes).ok())?;
+    #[cfg(not(windows))]
     let img = image::load_from_memory(&bytes).ok()?;
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
@@ -441,9 +508,8 @@ pub fn pick_tag_menu(s: &mut State, anchor: &str, tx: &mut Tx) {
 }
 
 pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
-    let items = s.selected_items();
-    let Some(first) = items.first() else { return };
-    let n = items.len();
+    let Some(first) = s.first_selected_item() else { return };
+    let n = s.selection.len();
     let trashed = first.deleted.is_some();
     let has_file = first.file.is_some();
     let mut rate = PopupMenu::new();
@@ -510,8 +576,8 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
                 tx.copy(files.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n"));
             }
             "copyurl" => {
-                if let Some(it) = s.selected_items().first() {
-                    tx.copy(it.url.clone());
+                if let Some(it) = s.first_selected_item() {
+                    tx.copy(it.url);
                 }
             }
             "tag" => {
@@ -695,6 +761,8 @@ pub fn confirm(s: &mut State, action: ConfirmAction, tx: &mut Tx) {
         ConfirmAction::EmptyTrash => {
             let n = s.store.edit(|lib| lib.empty_trash());
             s.selection.clear();
+            s.selection_changed();
+            s.last_trashed.clear();
             s.load_inspector();
             s.toast(format!("Deleted {n} item{}", if n == 1 { "" } else { "s" }), tx);
         }
@@ -702,6 +770,8 @@ pub fn confirm(s: &mut State, action: ConfirmAction, tx: &mut Tx) {
             close_quick(s);
             s.store.edit(|lib| lib.delete_forever(&ids));
             s.selection.clear();
+            s.selection_changed();
+            s.last_trashed.clear();
             s.load_inspector();
         }
         ConfirmAction::DeleteFolder(id) => {
@@ -846,10 +916,12 @@ pub fn switch_library(s: &mut State, path: PathBuf, tx: &mut Tx) {
             }
             s.settings.save();
             s.selection.clear();
+            s.selection_changed();
+            s.last_trashed.clear();
             s.ins.id = Some(String::new());
             s.load_inspector();
             s.set_view(View::All);
-            s.handles.borrow_mut().clear();
+            s.clear_caches();
             s.store.changed();
             crate::media::start(&s.store);
             s.toast(format!("Opened {}", path.display()), tx);
@@ -979,20 +1051,20 @@ pub fn import_eagle_dialog(_s: &mut State, tx: &mut Tx) {
     });
 }
 
-/// Save a picture Kept captured or found on the clipboard, into the open collection.
-fn save_picture(s: &mut State, img: image::RgbaImage, name: &str, origin: &str, tx: &mut Tx) {
-    let mut png = Vec::new();
-    if image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_err() {
-        return;
-    }
-    let mut opts = s.add_opts(origin);
+/// Encode and store a captured or pasted picture on a background thread so a 4K PNG encode
+/// never stalls the UI thread.
+fn save_png_bytes_bg(store: &crate::library::Store, png: Vec<u8>, name: &str, mut opts: crate::library::AddOpts) -> Option<String> {
     opts.allow_duplicate = true;
     let fname = format!("{name} {}.png", crate::library::short_date(crate::library::now_ms()));
-    if let Ok(id) = s.store.add_bytes(&png, Some(&fname), Some("image/png"), &opts) {
-        s.store.process(&id);
-        s.select_only(&id);
-        s.toast(format!("Saved {}", name.to_lowercase()), tx);
-    }
+    let id = store.add_bytes(&png, Some(&fname), Some("image/png"), &opts).ok()?;
+    store.process(&id);
+    Some(id)
+}
+
+fn encode_rgba_png(img: image::RgbaImage) -> Option<Vec<u8>> {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
 }
 
 pub fn capture_screen(s: &mut State, tx: &mut Tx) {
@@ -1001,14 +1073,22 @@ pub fn capture_screen(s: &mut State, tx: &mut Tx) {
     }
     #[cfg(windows)]
     {
-        // Let a menu or the window get out of the way first.
+        // Let a menu or the window get out of the way first; capture, encode PNG and store off
+        // the UI thread.
         let Some(h) = s.handle.clone() else { return };
+        let store = s.store.clone();
+        let opts = s.add_opts("capture");
         let _ = tx;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(350));
-            let img = crate::wincapture::capture_screen();
-            h.update(move |s: &mut State, tx| match img {
-                Some(img) => save_picture(s, img, "Screenshot", "capture", tx),
+            let saved = crate::wincapture::capture_screen()
+                .and_then(encode_rgba_png)
+                .and_then(|png| save_png_bytes_bg(&store, png, "Screenshot", opts));
+            h.update(move |s: &mut State, tx| match saved {
+                Some(id) => {
+                    s.select_only(&id);
+                    s.toast("Saved screenshot", tx);
+                }
                 None => s.toast("Couldn't capture the screen", tx),
             });
         });
@@ -1022,6 +1102,8 @@ pub fn capture_area(s: &mut State, tx: &mut Tx) {
     #[cfg(windows)]
     {
         let Some(h) = s.handle.clone() else { return };
+        let store = s.store.clone();
+        let opts = s.add_opts("capture");
         let before = crate::wincapture::clipboard_sequence();
         if !crate::wincapture::start_area_snip() {
             s.toast("Couldn't open the snipping overlay", tx);
@@ -1034,8 +1116,17 @@ pub fn capture_area(s: &mut State, tx: &mut Tx) {
                 if crate::wincapture::clipboard_sequence() != before {
                     // Give the snipping tool a moment to finish writing every format.
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    if let Some(img) = crate::wincapture::clipboard_image() {
-                        h.update(move |s: &mut State, tx| save_picture(s, img, "Capture", "capture", tx));
+                    let png = crate::wincapture::clipboard_pic().and_then(|pic| match pic {
+                        crate::wincapture::ClipboardPic::Png(b) => Some(b),
+                        crate::wincapture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
+                    });
+                    if let Some(png) = png
+                        && let Some(id) = save_png_bytes_bg(&store, png, "Capture", opts.clone())
+                    {
+                        h.update(move |s: &mut State, tx| {
+                            s.select_only(&id);
+                            s.toast("Saved capture", tx);
+                        });
                         return;
                     }
                 }
@@ -1048,8 +1139,24 @@ pub fn capture_area(s: &mut State, tx: &mut Tx) {
 
 pub fn save_clipboard(s: &mut State, tx: &mut Tx) {
     #[cfg(windows)]
-    if let Some(img) = crate::wincapture::clipboard_image() {
-        save_picture(s, img, "Clipboard image", "paste", tx);
+    if let Some(pic) = crate::wincapture::clipboard_pic() {
+        let Some(h) = s.handle.clone() else { return };
+        let store = s.store.clone();
+        let opts = s.add_opts("paste");
+        std::thread::spawn(move || {
+            let png = match pic {
+                crate::wincapture::ClipboardPic::Png(b) => Some(b),
+                crate::wincapture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
+            };
+            if let Some(png) = png
+                && let Some(id) = save_png_bytes_bg(&store, png, "Clipboard image", opts)
+            {
+                h.update(move |s: &mut State, tx| {
+                    s.select_only(&id);
+                    s.toast("Saved clipboard image", tx);
+                });
+            }
+        });
         return;
     }
     tx.read_clipboard(|s: &mut State, c, tx| s.paste(c, tx));

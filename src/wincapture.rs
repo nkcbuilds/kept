@@ -47,24 +47,41 @@ pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// The picture on the clipboard: its PNG when an app put one there (keeps transparency),
-/// else the device-independent bitmap.
-pub fn clipboard_image() -> Option<RgbaImage> {
+/// An image read off the clipboard: already-encoded PNG bytes when the source app provided
+/// them (zero decode / re-encode cost), or raw RGBA pixels from a DIB.
+pub enum ClipboardPic {
+    Png(Vec<u8>),
+    Rgba(RgbaImage),
+}
+
+/// The picture on the clipboard, keeping raw PNG bytes intact when available.
+pub fn clipboard_pic() -> Option<ClipboardPic> {
     unsafe {
         OpenClipboard(None).ok()?;
         let png = RegisterClipboardFormatW(w!("PNG"));
         let out = (|| {
-            if png != 0 && IsClipboardFormatAvailable(png).is_ok()
+            if png != 0
+                && IsClipboardFormatAvailable(png).is_ok()
                 && let Some(bytes) = global_bytes(GetClipboardData(png).ok()?)
-                    && let Ok(img) = image::load_from_memory(&bytes) {
-                        return Some(img.to_rgba8());
-                    }
+                && bytes.starts_with(b"\x89PNG")
+            {
+                return Some(ClipboardPic::Png(bytes));
+            }
             const CF_DIB: u32 = 8;
             let bytes = global_bytes(GetClipboardData(CF_DIB).ok()?)?;
-            dib_rgba(&bytes)
+            dib_rgba(&bytes).map(ClipboardPic::Rgba)
         })();
         let _ = CloseClipboard();
         out
+    }
+}
+
+/// The picture on the clipboard: its PNG when an app put one there (keeps transparency),
+/// else the device-independent bitmap.
+pub fn clipboard_image() -> Option<RgbaImage> {
+    match clipboard_pic()? {
+        ClipboardPic::Png(bytes) => image::load_from_memory(&bytes).ok().map(|i| i.to_rgba8()),
+        ClipboardPic::Rgba(img) => Some(img),
     }
 }
 

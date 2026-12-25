@@ -2,7 +2,6 @@
 //! large libraries scroll smoothly.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -38,9 +37,12 @@ pub struct Cell {
     pub liked: bool,
 }
 
-/// A tile's place in the layout. The rest of what it draws is read when its row is built.
+/// A tile's place in the layout. Copy-sized (no String allocations per item); the rest of what
+/// it draws is read directly by index when its row comes on screen.
+#[derive(Clone, Copy)]
 pub struct Slot {
-    pub id: String,
+    pub list_pos: usize,
+    pub item_idx: usize,
     pub w: f32,
     /// The tile's own height, for masonry columns (other layouts use the row's).
     pub h: f32,
@@ -57,10 +59,20 @@ pub struct GridRow {
 
 pub struct GridModel {
     pub rows: Vec<GridRow>,
-    pub keys: Vec<String>,
-    /// Item id -> (row, column), for keyboard navigation.
-    pub pos: HashMap<String, (usize, usize)>,
     pub layout: Layout,
+}
+
+impl GridModel {
+    /// Locate an item's `(row, column)` on demand for Up/Down keyboard navigation.
+    pub fn find_pos(&self, list: &[String], id: &str) -> Option<(usize, usize)> {
+        let want_pos = list.iter().position(|x| x == id)?;
+        for (r, gr) in self.rows.iter().enumerate() {
+            if let Some(c) = gr.cells.iter().position(|sl| sl.list_pos == want_pos) {
+                return Some((r, c));
+            }
+        }
+        None
+    }
 }
 
 const PAD: f32 = 16.0;
@@ -69,9 +81,9 @@ const LABEL_H: f32 = 24.0;
 /// Room on the right kept for the overlay scroll bar.
 const SCROLLBAR: f32 = 0.0;
 
-/// Everything a tile draws, read from the library when its row comes on screen.
+/// Everything a tile draws, read directly by index from the library when its row comes on screen.
 fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
-    let it = lib.get(&slot.id)?;
+    let it = lib.data.items.get(slot.item_idx)?;
     let image = lib
         .thumb_path(it)
         .filter(|p| !p.to_string_lossy().contains(".src."))
@@ -113,18 +125,18 @@ fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
     })
 }
 
-fn build(s: &State, list: &[String], width: f32) -> GridModel {
+fn build(s: &State, indices: &[usize], width: f32) -> GridModel {
     let lib = s.store.lock();
+    let items = &lib.data.items;
     let gap = th::GAP;
     let target = s.thumb;
     let w = width.max(120.0);
-    let cell_of = |id: &str, cw: f32| -> Option<Slot> { Some(Slot { id: id.to_string(), w: cw, h: 0.0 }) };
     let mut rows = Vec::new();
     match s.layout {
         Layout::Justified => {
-            let mut cur: Vec<(String, f32)> = Vec::new();
+            let mut cur: Vec<(usize, usize, f32)> = Vec::new();
             let mut sum = 0.0f32;
-            let flush = |cur: &mut Vec<(String, f32)>, sum: &mut f32, last: bool, rows: &mut Vec<GridRow>| {
+            let flush = |cur: &mut Vec<(usize, usize, f32)>, sum: &mut f32, last: bool, rows: &mut Vec<GridRow>| {
                 if cur.is_empty() {
                     return;
                 }
@@ -133,7 +145,10 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                 if last {
                     h = h.min(target);
                 }
-                let mut cells: Vec<Slot> = cur.iter().filter_map(|(id, a)| cell_of(id, (a * h).floor())).collect();
+                let mut cells: Vec<Slot> = cur
+                    .iter()
+                    .map(|&(list_pos, item_idx, a)| Slot { list_pos, item_idx, w: (a * h).floor(), h: 0.0 })
+                    .collect();
                 // Give the pixels flooring dropped to the last tile, so full rows end flush.
                 if !last {
                     let extra = (w - cells_w(&cells) - gaps).max(0.0);
@@ -145,10 +160,10 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                 cur.clear();
                 *sum = 0.0;
             };
-            for id in list {
-                let Some(it) = lib.get(id) else { continue };
+            for (list_pos, &item_idx) in indices.iter().enumerate() {
+                let Some(it) = items.get(item_idx) else { continue };
                 let a = it.aspect().clamp(0.3, 3.5);
-                cur.push((id.clone(), a));
+                cur.push((list_pos, item_idx, a));
                 sum += a;
                 if sum * target + gap * (cur.len() as f32 - 1.0) >= w {
                     flush(&mut cur, &mut sum, false, &mut rows);
@@ -159,44 +174,46 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
         Layout::Grid => {
             let cols = (((w + gap) / (target + gap)).floor() as usize).max(1);
             let size = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-            for chunk in list.chunks(cols) {
-                let cells = chunk.iter().filter_map(|id| cell_of(id, size)).collect();
+            rows.reserve(indices.len().div_ceil(cols));
+            for (chunk_i, chunk) in indices.chunks(cols).enumerate() {
+                let base = chunk_i * cols;
+                let cells = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &item_idx)| Slot { list_pos: base + k, item_idx, w: size, h: 0.0 })
+                    .collect();
                 rows.push(GridRow { h: size, cells, columns: Vec::new(), pads: Vec::new() });
             }
         }
         Layout::Masonry => {
             // Columns, each tile at its own height, built in bands so the grid stays virtualised.
-            // Inside a band each tile goes to the shortest column; then the columns are evened
-            // out so bands meet without a ragged edge: each column scales by at most 10% (a
-            // centred crop too small to notice) and any difference left goes into its gaps, never
-            // into cropping one tile. Ten tiles a column keeps the differences small.
             let cols = (((w + gap) / (target * 1.25 + gap)).floor() as usize).max(1);
             let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             let per_band = cols * 10;
-            let n_bands = list.len().div_ceil(per_band);
-            for (b, chunk) in list.chunks(per_band).enumerate() {
+            let n_bands = indices.len().div_ceil(per_band);
+            rows.reserve(n_bands);
+            for (b, chunk) in indices.chunks(per_band).enumerate() {
+                let base = b * per_band;
                 let last = b + 1 == n_bands;
-                let mut columns: Vec<Vec<(String, f32)>> = vec![Vec::new(); cols];
+                let mut columns: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); cols];
                 let mut heights = vec![0.0f32; cols];
-                for id in chunk {
-                    let Some(it) = lib.get(id) else { continue };
+                for (k, &item_idx) in chunk.iter().enumerate() {
+                    let Some(it) = items.get(item_idx) else { continue };
                     let th_ = cw / it.aspect().clamp(0.45, 2.6);
                     let c = (0..cols).min_by(|&a, &b| heights[a].total_cmp(&heights[b])).unwrap_or(0);
-                    columns[c].push((id.clone(), th_));
+                    columns[c].push((base + k, item_idx, th_));
                     heights[c] += th_ + gap;
                 }
                 let band = heights.iter().cloned().fold(0.0f32, f32::max) - gap;
-                let mut cells = Vec::new();
-                let mut lens = Vec::new();
-                let mut pads = Vec::new();
+                let mut cells = Vec::with_capacity(chunk.len());
+                let mut lens = Vec::with_capacity(cols);
+                let mut pads = Vec::with_capacity(cols);
                 for col_items in &columns {
                     let n = col_items.len();
-                    let total: f32 = col_items.iter().map(|(_, h)| h).sum();
+                    let total: f32 = col_items.iter().map(|(_, _, h)| h).sum();
                     let gaps = gap * (n as f32 - 1.0).max(0.0);
                     let k = if last || total <= 0.0 { 1.0 } else { ((band - gaps) / total).clamp(0.9, 1.1) };
-                    let mut heights: Vec<f32> = col_items.iter().map(|(_, h)| (h * k).floor()).collect();
-                    // What scaling couldn't take up: rounding goes to the last tile, the rest
-                    // widens the gaps a little (ending flush whenever the band has room).
+                    let mut heights: Vec<f32> = col_items.iter().map(|(_, _, h)| (h * k).floor()).collect();
                     let mut extra = if last { 0.0 } else { band - gaps - heights.iter().sum::<f32>() };
                     if extra.abs() < n as f32 + 1.0 {
                         if let Some(h) = heights.last_mut() {
@@ -205,11 +222,8 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
                         extra = 0.0;
                     }
                     let pad = if n > 1 { (extra / (n as f32 - 1.0)).max(0.0) } else { 0.0 };
-                    for ((id, _), hh) in col_items.iter().zip(heights) {
-                        if let Some(mut c) = cell_of(id, cw) {
-                            c.h = hh.max(20.0);
-                            cells.push(c);
-                        }
+                    for (&(list_pos, item_idx, _), hh) in col_items.iter().zip(heights) {
+                        cells.push(Slot { list_pos, item_idx, w: cw, h: hh.max(20.0) });
                     }
                     lens.push(n);
                     pads.push(pad.floor());
@@ -218,37 +232,33 @@ fn build(s: &State, list: &[String], width: f32) -> GridModel {
             }
         }
         Layout::List => {
-            for id in list {
-                if let Some(c) = cell_of(id, w) {
-                    rows.push(GridRow { h: LIST_ROW_H, cells: vec![c], columns: Vec::new(), pads: Vec::new() });
-                }
+            rows.reserve(indices.len());
+            for (list_pos, &item_idx) in indices.iter().enumerate() {
+                rows.push(GridRow {
+                    h: LIST_ROW_H,
+                    cells: vec![Slot { list_pos, item_idx, w, h: 0.0 }],
+                    columns: Vec::new(),
+                    pads: Vec::new(),
+                });
             }
         }
     }
-    let mut pos = HashMap::new();
-    let mut keys = Vec::with_capacity(rows.len());
-    for (r, gr) in rows.iter().enumerate() {
-        for (c, cell) in gr.cells.iter().enumerate() {
-            pos.insert(cell.id.clone(), (r, c));
-        }
-        keys.push(format!("row-{}-{}", gr.cells.first().map(|c| c.id.as_str()).unwrap_or(""), gr.cells.len()));
-    }
-    GridModel { rows, keys, pos, layout: s.layout }
+    GridModel { rows, layout: s.layout }
 }
 
 fn cells_w(cells: &[Slot]) -> f32 {
     cells.iter().map(|c| c.w).sum()
 }
 
-pub fn model(s: &State, list: &Rc<Vec<String>>, width: f32) -> Rc<GridModel> {
+pub fn model(s: &State, indices: &Rc<Vec<usize>>, width: f32) -> Rc<GridModel> {
     let rev = s.store.lock().rev;
-    let key = (rev, width.round() as u32, s.thumb.round() as u32, s.layout, Rc::as_ptr(list) as usize);
+    let key = (rev, width.round() as u32, s.thumb.round() as u32, s.layout, Rc::as_ptr(indices) as usize);
     let c = s.cache.borrow_mut();
     if c.grid_key != Some(key) || c.grid.is_none() {
         drop(c);
         let t = std::time::Instant::now();
-        let m = Rc::new(build(s, list, width));
-        if std::env::var_os("KEPT_TIMING").is_some() {
+        let m = Rc::new(build(s, indices, width));
+        if crate::media::timing() {
             eprintln!("kept: layout {} rows in {:?}", m.rows.len(), t.elapsed());
         }
         let mut c = s.cache.borrow_mut();
@@ -256,10 +266,10 @@ pub fn model(s: &State, list: &Rc<Vec<String>>, width: f32) -> Rc<GridModel> {
         c.grid_key = Some(key);
         return m;
     }
-    c.grid.clone().unwrap_or_else(|| Rc::new(GridModel { rows: vec![], keys: vec![], pos: HashMap::new(), layout: s.layout }))
+    c.grid.clone().unwrap_or_else(|| Rc::new(GridModel { rows: vec![], layout: s.layout }))
 }
 
-pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
+pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>, indices: &Rc<Vec<usize>>) -> El {
     let area_w = cx.layout_size("grid-area").map(|sz| sz[0]).unwrap_or_else(|| {
         let (ww, _) = cx.window_size();
         ww - if s.show_sidebar { th::SIDEBAR_W } else { 0.0 } - if s.show_inspector { th::INSPECTOR_W } else { 0.0 }
@@ -275,14 +285,16 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
     if list.is_empty() {
         return area.child(empty_state(s)).on_press(|s: &mut State| {
             s.selection.clear();
+            s.selection_changed();
             s.load_inspector();
         });
     }
-    let m = model(s, list, content_w);
+    let m = model(s, indices, content_w);
     let labels = s.settings.show_names;
     let labels = labels && !matches!(s.layout, Layout::List);
     let est = m.rows.first().map(|r| r.h).unwrap_or(s.thumb) + if s.layout == Layout::List { 2.0 } else { th::GAP } + if labels { LABEL_H } else { 0.0 };
     let km = m.clone();
+    let kl = list.clone();
     let bm = m.clone();
     let rows = col()
         .key("grid-rows")
@@ -295,7 +307,11 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
         .virtual_rows(
             m.rows.len(),
             est,
-            move |_: &State, i| Cow::Owned(km.keys.get(i).cloned().unwrap_or_default()),
+            move |_: &State, i| {
+                let Some(gr) = km.rows.get(i) else { return Cow::Borrowed("") };
+                let id = gr.cells.first().and_then(|c| kl.get(c.list_pos)).map(String::as_str).unwrap_or("");
+                Cow::Owned(format!("row-{id}-{}", gr.cells.len()))
+            },
             move |s: &State, i| match bm.rows.get(i) {
                 Some(r) => grid_row(s, r, bm.layout, labels),
                 None => el(),
@@ -315,6 +331,7 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>) -> El {
             .scroll(ScrollSpec::default())
             .on_press(|s: &mut State| {
                 s.selection.clear();
+                s.selection_changed();
                 s.load_inspector();
                 s.popover = None;
             })
@@ -361,7 +378,7 @@ fn grid_row(s: &State, r: &GridRow, layout: Layout, labels: bool) -> El {
 
 /// One line of the list view: preview, name, type, size, rating, tags and date.
 fn list_row(s: &State, c: &Cell) -> El {
-    let selected = s.selection.iter().any(|x| x == &c.id);
+    let selected = s.is_selected(&c.id);
     let img = c.image.as_ref().and_then(|p| s.image(p, 96));
     let thumb = el().size(44.0, 44.0).radius(7.0).clip_rounded(7.0).fill(th::tile_bg()).center();
     let thumb = match (c.kind, img) {
@@ -514,7 +531,7 @@ fn card_pill(glyph: &'static rune::Icon, tint: Color, label: &str, max_w: f32) -
 }
 
 fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
-    let selected = s.selection.iter().any(|x| x == &c.id);
+    let selected = s.is_selected(&c.id);
     let fit = if layout == Layout::Grid { SurfaceFit::Fit } else { SurfaceFit::Fill };
     let _ = h;
     let r = th::TILE_R;
@@ -784,7 +801,7 @@ fn empty_state(s: &State) -> El {
 }
 
 fn tag_cloud(s: &State) -> El {
-    let tags = s.store.lock().tag_counts();
+    let tags = s.tag_counts();
     let mut wrap = row().key("tag-cloud").w_full().flex_wrap().gap(8.0).px(PAD).pt(4.0).pb(40.0);
     if tags.is_empty() {
         return col()
@@ -796,8 +813,9 @@ fn tag_cloud(s: &State) -> El {
             .child(text("Add tags in the inspector, from the extension or through agents.").font(th::BODY).color(th::muted()));
     }
     let q = s.filters.query.to_lowercase();
-    for (t, n) in tags.into_iter().filter(|(t, _)| q.is_empty() || t.contains(&q)) {
+    for (t, n) in tags.iter().filter(|(t, _)| q.is_empty() || t.contains(&q)) {
         let (t1, t2) = (t.clone(), t.clone());
+        let n = *n;
         wrap = wrap.child(
             row()
                 .key(format!("tag-{t}"))

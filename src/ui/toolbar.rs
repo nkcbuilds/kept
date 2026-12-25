@@ -42,10 +42,10 @@ fn sort_phrase(s: &State) -> &'static str {
     }
 }
 
-pub fn toolbar(s: &State, cx: &mut Cx<State>, list: &[String]) -> El {
+pub fn toolbar(s: &State, cx: &mut Cx<State>, list: &[String], counts: &crate::filter::Counts) -> El {
     let insets = cx.chrome_insets();
     let tags_view = s.view == View::AllTags;
-    let n = if tags_view { s.store.lock().tag_counts().len() } else { list.len() };
+    let n = if tags_view { counts.tags } else { list.len() };
     let unit = if tags_view { if n == 1 { "tag" } else { "tags" } } else if n == 1 { "item" } else { "items" };
     let mut sub = format!("{n} {unit}");
     if !tags_view {
@@ -174,7 +174,7 @@ fn search_box(s: &State) -> El {
                 .shrink()
                 .min_w(0.0)
                 .color(th::text())
-                .placeholder("Search names, tags, notes", th::faint())
+                .placeholder("Search names, #tags, type:…", th::faint())
                 .on_edit(|s: &mut State| &mut s.search)
                 .on_input_change(|s: &mut State, _| s.filters.query = s.search.text.clone())
                 .on_focus_change(|s: &mut State, f, _| {
@@ -599,7 +599,7 @@ pub fn color_popover(s: &State) -> El {
         }
         grid = grid.child(r);
     }
-    let sel_palette: Vec<String> = s.selected_items().first().map(|it| it.palette.iter().map(|p| p.hex.clone()).collect()).unwrap_or_default();
+    let sel_palette: Vec<String> = s.first_selected_item().map(|it| it.palette.iter().map(|p| p.hex.clone()).collect()).unwrap_or_default();
     let mut c = col()
         .key("color-pop")
         .w(246.0)

@@ -215,6 +215,20 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
 .primary.done kbd { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .msg { margin-top: 8px; padding: 8px 10px; border-radius: 9px; font-size: 12px; background: rgba(255, 69, 58, 0.12); color: #ff8a80; }
+.saved-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(48, 209, 88, 0.12);
+  color: #6ee787;
+  font-size: 12px;
+  font-weight: 550;
+}
+.saved-banner svg { width: 13px; height: 13px; flex: none; }
+.saved-banner span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .secondary { display: flex; gap: 6px; margin-top: 8px; }
 .secondary button {
   flex: 1;

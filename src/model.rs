@@ -48,6 +48,25 @@ pub struct Swatch {
     pub ratio: f32,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Item {
@@ -56,54 +75,80 @@ pub struct Item {
     /// Display name (Eagle's "Name").
     pub name: String,
     /// Lowercase file extension without the dot (`png`, `mp4`, …); empty for links and notes.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub ext: String,
     /// Path of the stored file, relative to the library folder (`files/<id>.<ext>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// Path of the generated thumbnail, relative to the library folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
     /// Where it came from: the page it was saved from, or the link itself.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
     /// The direct media URL when saved from the web.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub source_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub site: String,
     /// Short description written for AI agents: what this is and why it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Personal notes (Eagle's "Notes"/annotation).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     /// Body text for notes.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Folder ids; an item can sit in several folders.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
     /// 0 (unrated) to 5 stars.
+    #[serde(skip_serializing_if = "is_zero_u8")]
     pub rating: u8,
     /// Hearted (the sidebar's Likes).
+    #[serde(skip_serializing_if = "is_false")]
     pub liked: bool,
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub width: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub height: u32,
     /// File size in bytes.
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub size: u64,
     /// Seconds, for video.
+    #[serde(skip_serializing_if = "is_zero_f64")]
     pub duration: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub palette: Vec<Swatch>,
     /// Milliseconds since the Unix epoch.
     pub added: i64,
     pub modified: i64,
     /// Set while the item sits in the trash.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted: Option<i64>,
     /// `extension`, `agent`, `drop`, `paste`, `import`.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub origin: String,
     /// The thumbnail could not be made; the grid shows a placeholder.
+    #[serde(skip_serializing_if = "is_false")]
     pub thumb_failed: bool,
     /// A large preview for Quick Look, for formats Kept can't draw itself (PSD, PDF, RAW…).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     /// Pages, for PDF and other documents.
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub pages: u32,
     /// Content hash of the stored file (xxh3-128, hex), for finding duplicates.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub hash: String,
     /// Perceptual difference hash of the picture (64 bits, hex), for finding similar images.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub dhash: String,
     /// Comments pinned to areas of the picture.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Annotation>,
 }
 
@@ -113,9 +158,13 @@ pub struct Item {
 #[serde(default)]
 pub struct Annotation {
     pub id: String,
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub x: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub y: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub w: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
     pub h: f32,
     pub text: String,
     pub added: i64,

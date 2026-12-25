@@ -171,7 +171,7 @@ function openOptions() {
 async function connect() {
   $('status-text').textContent = 'Connecting…';
   $('status').className = 'status';
-  const res = await send({ type: 'ping' });
+  const res = await send({ type: 'ping', url: web && tab ? tab.url : '' });
   const ok = res && res.ok && res.result && res.result.ok;
   $('online').hidden = !ok;
   $('offline').hidden = !!ok;
@@ -180,12 +180,23 @@ async function connect() {
     $('status').className = 'status bad';
     return;
   }
-  const { ping, tags: allTags } = res.result;
+  const { ping, tags: allTags, existing } = res.result;
   folders = res.result.folders || [];
   settings = res.result.settings || {};
   $('status-text').textContent = `${ping.library} · ${Number(ping.items).toLocaleString()}`;
   $('status').title = `Connected to ${ping.library}`;
   $('status').className = 'status ok';
+  const banner = $('saved-banner');
+  if (existing && existing.length) {
+    const first = existing[0];
+    const where = first.folders && first.folders.length ? first.folders[0] : 'Inbox';
+    const more = existing.length > 1 ? ` (+${existing.length - 1} more)` : '';
+    const tagHint = first.tags && first.tags.length ? ` · ${first.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}` : '';
+    banner.innerHTML = `${ICON.check}<span>Already in Kept · ${esc(where)}${esc(more)}${esc(tagHint)}</span>`;
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
   const { lastFolder } = await chrome.storage.local.get('lastFolder');
   const want = settings.defaultFolder || lastFolder;
   folder = want && folders.some((f) => f.id === want) ? want : '';

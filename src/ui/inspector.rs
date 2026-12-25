@@ -40,11 +40,21 @@ fn block(label: &str, body: El) -> El {
 
 pub fn inspector(s: &State, cx: &mut Cx<State>) -> El {
     let _ = cx;
-    let items = s.selected_items();
-    let body = match items.len() {
+    let is_empty = s.selection.is_empty();
+    let body = match s.selection.len() {
         0 => empty(s),
-        1 => single(s, &items[0]),
-        _ => multi(s, &items),
+        1 => match s.first_selected_item() {
+            Some(it) => single(s, &it),
+            None => empty(s),
+        },
+        _ => {
+            let summary = s.multi_summary();
+            if summary.count == 0 {
+                empty(s)
+            } else {
+                multi(s, &summary)
+            }
+        }
     };
     col()
         .key("inspector")
@@ -52,7 +62,7 @@ pub fn inspector(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(th::bg())
         .border_sides([0.0, 0.0, 0.0, 1.0], th::line())
-        .child(row().key("ins-top").w_full().h(if items.is_empty() { th::TITLEBAR_H - 18.0 } else { th::TITLEBAR_H }).window_drag())
+        .child(row().key("ins-top").w_full().h(if is_empty { th::TITLEBAR_H - 18.0 } else { th::TITLEBAR_H }).window_drag())
         .child(col().key("ins-scroll").w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
@@ -450,29 +460,27 @@ fn folders_editor(s: &State, it: &Item) -> El {
     )
 }
 
-fn multi(s: &State, items: &[Item]) -> El {
-    let n = items.len();
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let common: Vec<String> = items[0].tags.iter().filter(|t| items.iter().all(|i| i.has_tag(t))).cloned().collect();
+fn multi(s: &State, m: &super::MultiSummary) -> El {
+    let n = m.count;
+    let total = m.total_size;
     let mut thumbs = row().key("multi-thumbs").gap(6.0);
-    for it in items.iter().take(4) {
-        let path = s.store.lock().thumb_path(it).filter(|p| !p.to_string_lossy().contains(".src."));
+    for (kind, path) in &m.previews {
         let mut t = el().size(58.0, 58.0).radius(8.0).clip_rounded(8.0).fill(th::tile_bg());
-        if let Some(img) = path.and_then(|p| s.image(&p, 96)) {
+        if let Some(img) = path.as_deref().and_then(|p| s.image(p, 96)) {
             t = t.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill));
         } else {
-            let (bg, i) = match it.kind {
+            let (bg, i) = match kind {
                 Kind::Note => (th::card(), &ic::NOTE),
                 Kind::Link => (th::tile_bg(), &ic::LINK),
                 Kind::Video => (th::tile_bg(), &ic::FILM),
                 _ => (th::tile_bg(), &ic::FILE),
             };
-            t = t.fill(bg).center().child(icon(i, 20.0).color(if it.kind == Kind::Note { Color::srgb(0x6a6a6a) } else { th::faint() }));
+            t = t.fill(bg).center().child(icon(i, 20.0).color(if *kind == Kind::Note { Color::srgb(0x6a6a6a) } else { th::faint() }));
         }
         thumbs = thumbs.child(t);
     }
     let mut tags = row().w_full().flex_wrap().gap(6.0);
-    for t in &common {
+    for t in &m.common_tags {
         let tag = t.clone();
         tags = tags.child(chip(
             &format!("mtag-{t}"),
@@ -488,7 +496,7 @@ fn multi(s: &State, items: &[Item]) -> El {
             })),
         ));
     }
-    let all_trashed = items.iter().all(|i| i.deleted.is_some());
+    let all_trashed = m.all_trashed;
     col()
         .key("ins-multi")
         .w_full()
@@ -516,7 +524,7 @@ fn multi(s: &State, items: &[Item]) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .children((!common.is_empty()).then_some(tags))
+                .children((!m.common_tags.is_empty()).then_some(tags))
                 .child(
                     field("ins-tag", &s.ins.tag, "Add tags to all…", |s: &mut State| &mut s.ins.tag)
                         .on_submit(|s: &mut State, _| add_tags_from_field(s)),

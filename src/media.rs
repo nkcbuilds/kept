@@ -27,6 +27,7 @@ fn publish(store: &Store) {
 }
 
 pub fn start(store: &Store) {
+    let epoch = store.bump_generation();
     let (tx, rx) = mpsc::channel::<String>();
     store.set_media_queue(tx);
     let (ptx, prx) = mpsc::channel::<()>();
@@ -40,6 +41,9 @@ pub fn start(store: &Store) {
                 while prx.recv().is_ok() {
                     std::thread::sleep(std::time::Duration::from_millis(150));
                     while prx.try_recv().is_ok() {}
+                    if store.generation() != epoch {
+                        return;
+                    }
                     store.lock().touch();
                     store.changed();
                 }
@@ -66,6 +70,9 @@ pub fn start(store: &Store) {
                             Err(_) => return,
                         }
                     };
+                    if store.generation() != epoch {
+                        return;
+                    }
                     process(&store, &id);
                 }
             })
@@ -88,11 +95,21 @@ pub fn start(store: &Store) {
     let store = store.clone();
     std::thread::Builder::new()
         .name("kept-hashes".into())
-        .spawn(move || backfill_hashes(&store))
+        .spawn(move || backfill_hashes(&store, epoch))
         .ok();
 }
 
-fn backfill_hashes(store: &Store) {
+fn backfill_hashes(store: &Store, epoch: u64) {
+    // Wait briefly so initial UI paint / startup never contends with the 100k-item scan.
+    for _ in 0..6 {
+        if store.generation() != epoch {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if store.generation() != epoch {
+        return;
+    }
     let todo: Vec<(String, Option<PathBuf>, Option<PathBuf>, bool, bool)> = {
         let lib = store.lock();
         lib.data
@@ -111,17 +128,23 @@ fn backfill_hashes(store: &Store) {
     let mut pending = 0usize;
     let mut last = std::time::Instant::now();
     let flush = |pending: &mut usize| {
-        if *pending > 0 {
+        if *pending > 0 && store.generation() == epoch {
             store.lock().touch();
             store.changed();
             *pending = 0;
         }
     };
     for (id, file, thumb, need_hash, need_dhash) in todo {
+        if store.generation() != epoch {
+            return;
+        }
         let hash = if need_hash { file.as_deref().and_then(|f| file_hash(f).ok()) } else { None };
         let dhash = if need_dhash { thumb.as_deref().and_then(open_image).map(|i| dhash_of(&i)) } else { None };
         if hash.is_none() && dhash.is_none() {
             continue;
+        }
+        if store.generation() != epoch {
+            return;
         }
         {
             let mut lib = store.lock();
@@ -129,9 +152,10 @@ fn backfill_hashes(store: &Store) {
                 lib.note_hash(&id, h);
             }
             if let Some(it) = lib.get_mut(&id)
-                && let Some(d) = dhash {
-                    it.dhash = d;
-                }
+                && let Some(d) = dhash
+            {
+                it.dhash = d;
+            }
         }
         pending += 1;
         if last.elapsed() > std::time::Duration::from_secs(2) {
@@ -182,13 +206,19 @@ pub fn dhash_of(img: &DynamicImage) -> String {
     format!("{bits:016x}")
 }
 
-/// Bits that differ between two difference hashes; `None` when either is missing.
-pub fn dhash_distance(a: &str, b: &str) -> Option<u32> {
-    let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
-    // All zeros is a flat picture hashed by 0.3.0 before flat ones were left out.
-    if a == 0 || b == 0 {
+/// Parse a non-flat 64-bit difference hash from hex.
+#[inline]
+pub fn parse_dhash(s: &str) -> Option<u64> {
+    if s.len() != 16 {
         return None;
     }
+    let v = u64::from_str_radix(s, 16).ok()?;
+    (v != 0).then_some(v)
+}
+
+/// Bits that differ between two difference hashes; `None` when either is missing.
+pub fn dhash_distance(a: &str, b: &str) -> Option<u32> {
+    let (a, b) = (parse_dhash(a)?, parse_dhash(b)?);
     Some((a ^ b).count_ones())
 }
 
@@ -289,7 +319,7 @@ pub fn process(store: &Store, id: &str) {
 }
 
 /// `KEPT_TIMING` logs how long each item took.
-fn timing() -> bool {
+pub fn timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KEPT_TIMING").is_some())
 }
@@ -307,9 +337,10 @@ fn open_image(path: &Path) -> Option<DynamicImage> {
     Some(img)
 }
 
-/// Formats Windows decodes better than Kept's own readers: JPEG shrinks while it decodes, WebP is
-/// several times faster, and HEIC, AVIF and JPEG XR need Windows' codecs anyway.
-const WIC_FIRST: [&str; 12] = ["jpg", "jpeg", "jpe", "jfif", "webp", "heic", "heif", "hif", "avif", "jxr", "wdp", "hdp"];
+/// Formats Windows decodes and scales faster than Kept's own readers: JPEG shrinks while it
+/// decodes, WebP and PNG use WIC's SIMD decoder + Fant scaler, and HEIC, AVIF and JPEG XR need
+/// Windows' codecs anyway.
+const WIC_FIRST: [&str; 14] = ["jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp", "heic", "heif", "hif", "avif", "jxr", "wdp", "hdp"];
 
 /// A picture for a thumbnail, at least `min_side` on its longest side when it is that big,
 /// upright, with its full upright size.
@@ -325,23 +356,53 @@ fn open_picture(path: &Path, ext: &str, min_side: u32) -> Option<(DynamicImage, 
     if WIC_FIRST.contains(&ext) { wic().or_else(own) } else { own().or_else(wic) }
 }
 
+/// Shrink `img` so its longest side is at most `max`, using WIC's SIMD Fant scaler on Windows.
+fn shrink(img: &DynamicImage, max: u32) -> DynamicImage {
+    #[cfg(windows)]
+    if let Some(scaled) = crate::wicimage::scale(img, max) {
+        return scaled;
+    }
+    img.thumbnail(max, max)
+}
+
+/// Whether `img` actually uses transparency (any pixel with alpha < 250), without cloning.
+fn has_real_alpha(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = img.as_rgba8() {
+        return rgba.as_raw().chunks_exact(4).any(|p| p[3] < 250);
+    }
+    img.to_rgba8().as_raw().chunks_exact(4).any(|p| p[3] < 250)
+}
+
 /// Write `img` (shrunk to `max` on its longest side) as `<stem>.jpg`, or `.png` when it has
 /// real transparency. Returns the file name.
 fn write_image(img: &DynamicImage, dir: &Path, stem: &str, max: u32) -> Option<String> {
     let (w, h) = img.dimensions();
-    let small = if w.max(h) > max { img.thumbnail(max, max) } else { img.clone() };
-    let has_alpha = small.color().has_alpha() && small.to_rgba8().pixels().any(|p| p.0[3] < 250);
+    let owned = (w.max(h) > max).then(|| shrink(img, max));
+    let small = owned.as_ref().unwrap_or(img);
+    let has_alpha = has_real_alpha(small);
     let name = if has_alpha { format!("{stem}.png") } else { format!("{stem}.jpg") };
     let out = dir.join(&name);
     let saved = if has_alpha {
-        small.to_rgba8().save(&out).is_ok()
+        match small.as_rgba8() {
+            Some(rgba) => rgba.save(&out).is_ok(),
+            None => small.to_rgba8().save(&out).is_ok(),
+        }
     } else {
-        let rgb = small.to_rgb8();
-        std::fs::File::create(&out)
-            .ok()
-            .map(std::io::BufWriter::new)
-            .and_then(|mut f| image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86).encode_image(&rgb).ok())
-            .is_some()
+        #[cfg(windows)]
+        let wic_ok = crate::wicimage::encode_jpeg(small, 0.86, &out);
+        #[cfg(not(windows))]
+        let wic_ok = false;
+        wic_ok || {
+            let rgb = small.to_rgb8();
+            std::fs::File::create(&out)
+                .ok()
+                .map(std::io::BufWriter::new)
+                .and_then(|mut f| image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86).encode_image(&rgb).ok())
+                .is_some()
+        }
     };
     saved.then_some(name)
 }
@@ -350,8 +411,8 @@ fn image_job(src: &Path, ext: &str, thumbs: &Path, id: &str, original: bool) -> 
     let Some((img, (w, h))) = open_picture(src, ext, THUMB_MAX) else {
         return Result_ { failed: original, ..Default::default() };
     };
-    // A decoder that shrinks while decoding hands back less than the full size already.
-    let small = if img.width().max(img.height()) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
+    // A decoder that shrinks while decoding hands back `<= THUMB_MAX` already.
+    let small = if img.width().max(img.height()) > THUMB_MAX { shrink(&img, THUMB_MAX) } else { img };
     let thumb = write_image(&small, thumbs, id, THUMB_MAX);
     Result_ {
         failed: thumb.is_none() && original,
@@ -368,9 +429,9 @@ fn image_job(src: &Path, ext: &str, thumbs: &Path, id: &str, original: bool) -> 
 /// Look, a large preview.
 fn picture_result(img: DynamicImage, thumbs: &Path, id: &str, dims: Option<(u32, u32)>) -> Result_ {
     let (w, h) = dims.unwrap_or_else(|| img.dimensions());
-    let big = if img.width().max(img.height()) > PREVIEW_MAX { img.thumbnail(PREVIEW_MAX, PREVIEW_MAX) } else { img };
+    let big = if img.width().max(img.height()) > PREVIEW_MAX { shrink(&img, PREVIEW_MAX) } else { img };
     let preview = (big.width().max(big.height()) > THUMB_MAX).then(|| write_image(&big, thumbs, &format!("{id}.preview"), PREVIEW_MAX)).flatten();
-    let small = big.thumbnail(THUMB_MAX, THUMB_MAX);
+    let small = if big.width().max(big.height()) > THUMB_MAX { shrink(&big, THUMB_MAX) } else { big };
     let thumb = write_image(&small, thumbs, id, THUMB_MAX);
     Result_ {
         failed: thumb.is_none(),
@@ -810,34 +871,67 @@ fn audio_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
 }
 
 /// Up to six dominant colours, by 4-bit-per-channel buckets merged by distance.
+/// Stride-samples directly from the thumbnail into a fixed 4096-entry table (no HashMap, no
+/// intermediate 64×64 resize allocation).
 pub fn palette_of(img: &DynamicImage) -> Vec<Swatch> {
-    let small = img.thumbnail(64, 64).to_rgba8();
-    let mut buckets: std::collections::HashMap<u16, (u64, u64, u64, u64)> = std::collections::HashMap::new();
+    let mut buckets = vec![(0u32, 0u32, 0u32, 0u32); 4096];
     let mut total = 0u64;
-    for p in small.pixels() {
-        let [r, g, b, a] = p.0;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let step_x = (w as usize / 64).max(1);
+    let step_y = (h as usize / 64).max(1);
+    let mut add = |r: u8, g: u8, b: u8, a: u8| {
         if a < 128 {
-            continue;
+            return;
         }
-        let key = ((r as u16 >> 4) << 8) | ((g as u16 >> 4) << 4) | (b as u16 >> 4);
-        let e = buckets.entry(key).or_default();
-        e.0 += r as u64;
-        e.1 += g as u64;
-        e.2 += b as u64;
+        let key = (((r as usize) >> 4) << 8) | (((g as usize) >> 4) << 4) | ((b as usize) >> 4);
+        let e = &mut buckets[key];
+        e.0 += r as u32;
+        e.1 += g as u32;
+        e.2 += b as u32;
         e.3 += 1;
         total += 1;
+    };
+    if let Some(rgba) = img.as_rgba8() {
+        let raw = rgba.as_raw();
+        let stride = w as usize * 4;
+        for y in (0..h as usize).step_by(step_y) {
+            let row = &raw[y * stride..(y + 1) * stride];
+            for x in (0..w as usize).step_by(step_x) {
+                let o = x * 4;
+                add(row[o], row[o + 1], row[o + 2], row[o + 3]);
+            }
+        }
+    } else if let Some(rgb) = img.as_rgb8() {
+        let raw = rgb.as_raw();
+        let stride = w as usize * 3;
+        for y in (0..h as usize).step_by(step_y) {
+            let row = &raw[y * stride..(y + 1) * stride];
+            for x in (0..w as usize).step_by(step_x) {
+                let o = x * 3;
+                add(row[o], row[o + 1], row[o + 2], 255);
+            }
+        }
+    } else {
+        let small = img.thumbnail(64, 64).to_rgba8();
+        for p in small.pixels() {
+            add(p.0[0], p.0[1], p.0[2], p.0[3]);
+        }
     }
     if total == 0 {
         return Vec::new();
     }
     let mut v: Vec<([f32; 3], u64)> = buckets
-        .values()
-        .map(|&(r, g, b, n)| ([r as f32 / n as f32, g as f32 / n as f32, b as f32 / n as f32], n))
+        .into_iter()
+        .filter(|&(_, _, _, n)| n > 0)
+        .map(|(r, g, b, n)| ([r as f32 / n as f32, g as f32 / n as f32, b as f32 / n as f32], n as u64))
         .collect();
     v.sort_by_key(|e| std::cmp::Reverse(e.1));
     let mut picked: Vec<([f32; 3], u64)> = Vec::new();
     for (c, n) in v {
-        if let Some(p) = picked.iter_mut().find(|(pc, _)| dist(*pc, c) < 42.0) {
+        if let Some(p) = picked.iter_mut().find(|(pc, _)| dist_sq(*pc, c) < 42.0 * 42.0) {
             p.1 += n;
         } else if picked.len() < 6 {
             picked.push((c, n));
@@ -854,23 +948,45 @@ pub fn palette_of(img: &DynamicImage) -> Vec<Swatch> {
         .collect()
 }
 
-pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
-    // Weighted RGB distance ("redmean"), close enough to perceptual for swatches.
-    let rm = (a[0] + b[0]) / 2.0;
+/// Squared weighted RGB distance ("redmean"), avoiding `sqrt()` in hot colour-filter loops.
+#[inline]
+pub fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let rm = (a[0] + b[0]) * 0.5;
     let dr = a[0] - b[0];
     let dg = a[1] - b[1];
     let db = a[2] - b[2];
-    (((512.0 + rm) * dr * dr) / 256.0 + 4.0 * dg * dg + ((767.0 - rm) * db * db) / 256.0).sqrt()
+    ((512.0 + rm) * dr * dr) * (1.0 / 256.0) + 4.0 * dg * dg + ((767.0 - rm) * db * db) * (1.0 / 256.0)
 }
 
-pub fn parse_hex(hex: &str) -> Option<[f32; 3]> {
-    let h = hex.trim().trim_start_matches('#');
-    let h = if h.len() == 3 { h.chars().flat_map(|c| [c, c]).collect::<String>() } else { h.to_string() };
-    if h.len() != 6 {
-        return None;
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    let v = u32::from_str_radix(&h, 16).ok()?;
-    Some([((v >> 16) & 255) as f32, ((v >> 8) & 255) as f32, (v & 255) as f32])
+}
+
+/// Zero-allocation hex colour parser (`#rrggbb`, `rrggbb`, `#rgb`, `rgb`).
+#[inline]
+pub fn parse_hex(hex: &str) -> Option<[f32; 3]> {
+    let b = hex.trim().trim_start_matches('#').as_bytes();
+    match b.len() {
+        6 => {
+            let r = (hex_nibble(b[0])? << 4) | hex_nibble(b[1])?;
+            let g = (hex_nibble(b[2])? << 4) | hex_nibble(b[3])?;
+            let bl = (hex_nibble(b[4])? << 4) | hex_nibble(b[5])?;
+            Some([r as f32, g as f32, bl as f32])
+        }
+        3 => {
+            let r = hex_nibble(b[0])?;
+            let g = hex_nibble(b[1])?;
+            let bl = hex_nibble(b[2])?;
+            Some([((r << 4) | r) as f32, ((g << 4) | g) as f32, ((bl << 4) | bl) as f32])
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -891,5 +1007,38 @@ mod tests {
         let flat = dhash_of(&DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 40, image::Rgba([0, 255, 0, 255]))));
         assert_eq!(flat, "-");
         assert_eq!(dhash_distance(&a, &flat), None);
+    }
+
+    #[test]
+    fn hex_and_palette() {
+        assert_eq!(parse_hex("#2687ff"), Some([38.0, 135.0, 255.0]));
+        assert_eq!(parse_hex("f0a"), Some([255.0, 0.0, 170.0]));
+        assert_eq!(parse_hex("xyz"), None);
+        assert_eq!(dist_sq([10.0, 20.0, 30.0], [10.0, 20.0, 30.0]), 0.0);
+
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(128, 128, image::Rgba([0x26, 0x87, 0xff, 255])));
+        let pal = palette_of(&img);
+        assert_eq!(pal.len(), 1);
+        assert_eq!(pal[0].hex, "#2687ff");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_scale_and_encode_jpeg() {
+        let mut img = image::RgbaImage::new(640, 480);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]);
+        }
+        let dyn_img = DynamicImage::ImageRgba8(img);
+        let scaled = crate::wicimage::scale(&dyn_img, 160).expect("wic scale");
+        assert_eq!(scaled.dimensions(), (160, 120));
+
+        let path = std::env::temp_dir().join(format!("kept-wic-test-{}.jpg", crate::library::new_id()));
+        assert!(crate::wicimage::encode_jpeg(&scaled, 0.86, &path));
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(crate::library::sniff_ext(&bytes), "jpg");
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(decoded.dimensions(), (160, 120));
     }
 }

@@ -22,6 +22,11 @@ pub fn now_ms() -> i64 {
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    NEXT_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Short, sortable, unique ids: base-36 milliseconds plus a counter and a little noise.
 pub fn new_id() -> String {
@@ -208,7 +213,7 @@ impl Library {
                 LibraryData::default()
             }
         };
-        let mut lib = Library { root: root.to_path_buf(), data, index: HashMap::new(), rev: 1, hashes: HashMap::new(), dup_hits: 0 };
+        let mut lib = Library { root: root.to_path_buf(), data, index: HashMap::new(), rev: next_rev(), hashes: HashMap::new(), dup_hits: 0 };
         if lib.data.name.is_empty() {
             lib.data.name = root
                 .file_name()
@@ -312,7 +317,7 @@ impl Library {
     }
 
     pub fn touch(&mut self) {
-        self.rev = self.rev.wrapping_add(1);
+        self.rev = next_rev();
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -945,6 +950,51 @@ impl StagedFile {
         Ok(self)
     }
 
+    /// Copy and hash a file in a single streaming pass (used when duplicates are allowed,
+    /// avoiding reading the source file twice).
+    pub fn copy_and_hash_into(src: &Path, root: &Path) -> std::io::Result<StagedFile> {
+        use std::io::{Read, Write};
+        let meta = std::fs::metadata(src)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        let id = new_id();
+        let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = src.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty());
+        let file_name = if ext.is_empty() { id.clone() } else { format!("{id}.{ext}") };
+        let dst = root.join("files").join(&file_name);
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&dst)?);
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut size = 0u64;
+        let res: std::io::Result<()> = (|| {
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                writer.write_all(&buf[..n])?;
+                size += n as u64;
+            }
+            writer.flush()
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&dst);
+            return Err(e);
+        }
+        Ok(StagedFile {
+            id,
+            ext,
+            name,
+            size,
+            hash: format!("{:032x}", hasher.digest128()),
+            rel: Some(format!("files/{file_name}")),
+            src: Some(src.to_path_buf()),
+        })
+    }
+
     /// Write `bytes` into the library at `root`.
     pub fn write_into(mut self, root: &Path, bytes: &[u8]) -> std::io::Result<StagedFile> {
         let name = self.file_name();
@@ -956,6 +1006,17 @@ impl StagedFile {
 
 // The shared store -----------------------------------------------------------------------------
 
+/// Live UI state mirrored from the window so agents (`GET /api/context` and MCP
+/// `get_current_context`) know what the user is looking at and what they have selected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiContext {
+    pub view: String,
+    pub view_label: String,
+    pub search: String,
+    pub selection: Vec<String>,
+    pub window_open: bool,
+}
+
 type Notify = Box<dyn Fn() + Send + Sync>;
 
 pub struct StoreInner {
@@ -965,6 +1026,10 @@ pub struct StoreInner {
     media: Mutex<Option<std::sync::mpsc::Sender<String>>>,
     /// Wakes the media publisher (see `media::publish`).
     media_done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    ui_context: Mutex<UiContext>,
+    /// Incremented whenever media workers restart (e.g. switching libraries) so stale
+    /// background workers and hash-backfill threads exit immediately.
+    generation: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -978,7 +1043,25 @@ impl Store {
             notify: Mutex::new(None),
             media: Mutex::new(None),
             media_done: Mutex::new(None),
+            ui_context: Mutex::new(UiContext::default()),
+            generation: AtomicU64::new(0),
         }))
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.0.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_ui_context(&self, ctx: UiContext) {
+        *self.0.ui_context.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
+    }
+
+    pub fn ui_context(&self) -> UiContext {
+        self.0.ui_context.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Library> {
@@ -997,22 +1080,55 @@ impl Store {
         r
     }
 
+    /// Like [`Self::edit`], but batches the UI refresh through the media publisher when one is
+    /// running (for bulk imports so 500 files don't trigger 500 UI re-queries).
+    pub fn edit_batched<R>(&self, f: impl FnOnce(&mut Library) -> R) -> R {
+        let r = {
+            let mut lib = self.lock();
+            let r = f(&mut lib);
+            lib.touch();
+            r
+        };
+        self.0.dirty.store(true, Ordering::Release);
+        if !self.media_done() {
+            self.changed();
+        }
+        r
+    }
+
     /// Copy a file from disk into the library. Hashing and copying happen before the library
     /// is locked, so the window keeps drawing through a big import.
     pub fn add_file(&self, src: &Path, opts: &AddOpts) -> std::io::Result<String> {
-        let staged = StagedFile::hash(src)?;
-        if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts)) {
-            return Ok(id);
-        }
+        self.add_file_inner(src, opts, false)
+    }
+
+    /// Same as [`Self::add_file`], batching UI refresh notifications during multi-file imports.
+    pub fn add_file_batched(&self, src: &Path, opts: &AddOpts) -> std::io::Result<String> {
+        self.add_file_inner(src, opts, true)
+    }
+
+    fn add_file_inner(&self, src: &Path, opts: &AddOpts, batched: bool) -> std::io::Result<String> {
         let root = self.root();
-        let staged = staged.copy_into(&root)?;
-        Ok(self.edit(|lib| lib.add_staged(staged, opts)))
+        let staged = if opts.allow_duplicate {
+            StagedFile::copy_and_hash_into(src, &root)?
+        } else {
+            let staged = StagedFile::hash(src)?;
+            if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts), batched) {
+                return Ok(id);
+            }
+            staged.copy_into(&root)?
+        };
+        Ok(if batched {
+            self.edit_batched(|lib| lib.add_staged(staged, opts))
+        } else {
+            self.edit(|lib| lib.add_staged(staged, opts))
+        })
     }
 
     /// Store raw bytes, writing the file before the library is locked.
     pub fn add_bytes(&self, bytes: &[u8], filename: Option<&str>, mime: Option<&str>, opts: &AddOpts) -> std::io::Result<String> {
         let staged = StagedFile::from_bytes(bytes, filename, mime);
-        if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts)) {
+        if let Some(id) = self.edit_if(|lib| lib.reuse_hash(&staged.hash, opts), false) {
             return Ok(id);
         }
         let root = self.root();
@@ -1021,10 +1137,21 @@ impl Store {
     }
 
     /// Like [`Self::edit`], but saves and tells the UI only when `f` returns something.
-    fn edit_if<R>(&self, f: impl FnOnce(&mut Library) -> Option<R>) -> Option<R> {
-        let r = f(&mut self.lock())?;
-        self.lock().touch();
-        self.changed();
+    fn edit_if<R>(&self, f: impl FnOnce(&mut Library) -> Option<R>, batched: bool) -> Option<R> {
+        let r = {
+            let mut lib = self.lock();
+            let r = f(&mut lib)?;
+            lib.touch();
+            r
+        };
+        if batched {
+            self.0.dirty.store(true, Ordering::Release);
+            if !self.media_done() {
+                self.changed();
+            }
+        } else {
+            self.changed();
+        }
         Some(r)
     }
 
@@ -1060,28 +1187,28 @@ impl Store {
         }
     }
 
+    pub fn has_media_workers(&self) -> bool {
+        self.0.media.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub fn save_now(&self) {
         if self.0.dirty.swap(false, Ordering::AcqRel) {
             let t = std::time::Instant::now();
-            match self.serialize() {
-                Ok((b, path)) => {
-                    if let Err(e) = write_atomic(&path, &b) {
-                        eprintln!("kept: could not save library: {e}");
-                        self.0.dirty.store(true, Ordering::Release);
-                    }
-                }
-                Err(e) => eprintln!("kept: could not serialize library: {e}"),
+            if let Err(e) = self.write_streaming() {
+                eprintln!("kept: could not save library: {e}");
+                self.0.dirty.store(true, Ordering::Release);
             }
-            if std::env::var_os("KEPT_TIMING").is_some() {
+            if crate::media::timing() {
                 eprintln!("kept: saved in {:?}", t.elapsed());
             }
         }
     }
 
-    /// `library.json` as bytes. Items are written a few thousand at a time, letting go of the
-    /// lock in between, so a big library never holds up the window while it saves. An item
-    /// changed mid-save marks the store dirty again and lands in the next save.
-    fn serialize(&self) -> serde_json::Result<(Vec<u8>, PathBuf)> {
+    /// Stream `library.json` directly into a buffered `.tmp` file and atomically rename it,
+    /// avoiding a 60+ MB in-memory `Vec<u8>` spike on large libraries. Items are written in
+    /// chunks, releasing the lock in between so the window never stalls while saving.
+    fn write_streaming(&self) -> std::io::Result<()> {
+        use std::io::Write;
         let (head, ids, path) = {
             let lib = self.lock();
             let head = json!({
@@ -1094,24 +1221,31 @@ impl Store {
             let ids: Vec<String> = lib.data.items.iter().map(|i| i.id.clone()).collect();
             (head, ids, lib.root.join(LIBRARY_FILE))
         };
-        let mut out = serde_json::to_vec(&head)?;
-        out.pop(); // the closing brace
-        out.extend_from_slice(br#","items":["#);
-        let mut first = true;
-        for chunk in ids.chunks(4000) {
-            let lib = self.lock();
-            for id in chunk {
-                if let Some(it) = lib.get(id) {
-                    if !first {
-                        out.push(b',');
+        let tmp = path.with_extension("json.tmp");
+        {
+            let file = std::fs::File::create(&tmp)?;
+            let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+            let mut head_bytes = serde_json::to_vec(&head).map_err(std::io::Error::other)?;
+            head_bytes.pop(); // the closing brace
+            out.write_all(&head_bytes)?;
+            out.write_all(br#","items":["#)?;
+            let mut first = true;
+            for chunk in ids.chunks(4000) {
+                let lib = self.lock();
+                for id in chunk {
+                    if let Some(it) = lib.get(id) {
+                        if !first {
+                            out.write_all(b",")?;
+                        }
+                        first = false;
+                        serde_json::to_writer(&mut out, it).map_err(std::io::Error::other)?;
                     }
-                    first = false;
-                    serde_json::to_writer(&mut out, it)?;
                 }
             }
+            out.write_all(b"]}")?;
+            out.flush()?;
         }
-        out.extend_from_slice(b"]}");
-        Ok((out, path))
+        std::fs::rename(&tmp, &path)
     }
 
     /// Save every half second while there are changes.

@@ -12,10 +12,13 @@ pub fn import_paths(store: &Store, paths: &[PathBuf], opts: &AddOpts) -> Vec<Str
     for p in paths {
         collect(p, &mut files, 0);
     }
-    let mut ids = Vec::new();
-    for f in files {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let batched = files.len() > 1;
+    let process_one = |f: &PathBuf| -> Option<String> {
         // A file dragged out of Kept and dropped back in only joins the folder.
-        let existing = store.lock().item_for_path(&f);
+        let existing = store.lock().item_for_path(f);
         if let Some(id) = existing {
             if !opts.folders.is_empty() {
                 store.edit(|lib| {
@@ -23,9 +26,9 @@ pub fn import_paths(store: &Store, paths: &[PathBuf], opts: &AddOpts) -> Vec<Str
                     lib.update(&id, &p);
                 });
             }
-            continue;
+            return None;
         }
-        let r = store.add_file(&f, opts);
+        let r = if batched { store.add_file_batched(f, opts) } else { store.add_file(f, opts) };
         match r {
             Ok(id) => {
                 // A file already in the library comes back as the existing item, which already
@@ -33,10 +36,41 @@ pub fn import_paths(store: &Store, paths: &[PathBuf], opts: &AddOpts) -> Vec<Str
                 if store.lock().get(&id).is_some_and(|it| it.thumb.is_none() && !it.thumb_failed) {
                     store.process(&id);
                 }
-                ids.push(id);
+                Some(id)
             }
-            Err(e) => eprintln!("kept: could not import {}: {e}", f.display()),
+            Err(e) => {
+                eprintln!("kept: could not import {}: {e}", f.display());
+                None
+            }
         }
+    };
+    let ids: Vec<String> = if files.len() >= 4 {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::with_capacity(files.len()));
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4).min(files.len());
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(f) = files.get(i) else { break };
+                        if let Some(id) = process_one(f) {
+                            results.lock().unwrap_or_else(|e| e.into_inner()).push((i, id));
+                        }
+                    }
+                });
+            }
+        });
+        let mut ordered = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        ordered.sort_by_key(|(i, _)| *i);
+        ordered.into_iter().map(|(_, id)| id).collect()
+    } else {
+        files.iter().filter_map(process_one).collect()
+    };
+    if batched && !ids.is_empty() {
+        store.changed();
     }
     ids
 }
@@ -81,38 +115,50 @@ pub fn save_url(store: &Store, url: &str, referer: Option<&str>, opts: &AddOpts)
 pub fn enrich_link(store: &Store, id: &str, screenshot: Option<Vec<u8>>) {
     let store = store.clone();
     let id = id.to_string();
-    std::thread::spawn(move || {
-        let (url, has_name, has_desc) = {
-            let lib = store.lock();
-            let Some(it) = lib.get(&id) else { return };
-            (it.url.clone(), !it.name.is_empty() && it.name != it.site, !it.description.is_empty())
-        };
-        if let Some(shot) = screenshot.filter(|s| !s.is_empty()) {
-            let _ = store.edit(|lib| lib.set_thumb_bytes(&id, &shot));
-            store.process(&id);
+    std::thread::spawn(move || enrich_link_sync(&store, &id, screenshot, false));
+}
+
+/// Synchronous bookmark enrichment. When `inline_media` is true (offline MCP mode without
+/// background media workers), also builds the thumbnail/palette synchronously.
+pub fn enrich_link_sync(store: &Store, id: &str, screenshot: Option<Vec<u8>>, inline_media: bool) {
+    let (url, has_name, has_desc) = {
+        let lib = store.lock();
+        let Some(it) = lib.get(id) else { return };
+        (it.url.clone(), !it.name.is_empty() && it.name != it.site, !it.description.is_empty())
+    };
+    if let Some(shot) = screenshot.filter(|s| !s.is_empty()) {
+        let _ = store.edit(|lib| lib.set_thumb_bytes(id, &shot));
+        if inline_media {
+            crate::media::process(store, id);
+        } else {
+            store.process(id);
         }
-        let Ok(meta) = net::fetch_meta(&url) else { return };
-        store.edit(|lib| {
-            if let Some(it) = lib.get_mut(&id) {
-                if !has_name && !meta.title.is_empty() {
-                    it.name = meta.title.clone();
-                }
-                if !has_desc && !meta.description.is_empty() {
-                    it.description = meta.description.chars().take(400).collect();
-                }
-                if !meta.site.is_empty() {
-                    it.site = meta.site.clone();
-                }
+    }
+    let Ok(meta) = net::fetch_meta(&url) else { return };
+    store.edit(|lib| {
+        if let Some(it) = lib.get_mut(id) {
+            if !has_name && !meta.title.is_empty() {
+                it.name = meta.title.clone();
             }
-        });
-        let needs_thumb = store.lock().get(&id).is_some_and(|it| it.thumb.is_none());
-        if needs_thumb
-            && !meta.image.is_empty()
-            && let Ok(d) = net::download(&meta.image, Some(&url))
-            && !d.bytes.is_empty()
-        {
-            let _ = store.edit(|lib| lib.set_thumb_bytes(&id, &d.bytes));
-            store.process(&id);
+            if !has_desc && !meta.description.is_empty() {
+                it.description = meta.description.chars().take(400).collect();
+            }
+            if !meta.site.is_empty() {
+                it.site = meta.site.clone();
+            }
         }
     });
+    let needs_thumb = store.lock().get(id).is_some_and(|it| it.thumb.is_none());
+    if needs_thumb
+        && !meta.image.is_empty()
+        && let Ok(d) = net::download(&meta.image, Some(&url))
+        && !d.bytes.is_empty()
+    {
+        let _ = store.edit(|lib| lib.set_thumb_bytes(id, &d.bytes));
+        if inline_media {
+            crate::media::process(store, id);
+        } else {
+            store.process(id);
+        }
+    }
 }

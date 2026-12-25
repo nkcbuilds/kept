@@ -58,13 +58,18 @@ Any MCP client:
 ```
 
 Settings → Agents in the app shows both with the right path filled in. The MCP server talks to
-the running app, or opens the library itself when the app is closed. Its tools:
+the running app (automatically reconnecting if Kept opens, closes or restarts), or opens the
+library itself when the app is closed and processes thumbnails/metadata inline. Its tools:
 
-- `search_library`, `get_item` (can return the image itself), `find_similar`, `list_duplicates`
-- `add_comment`
+- `get_current_context` (live view, search and selected items from the open window, with optional labeled thumbnails)
+- `get_library_stats` (counts by type, inbox/untagged/liked/duplicates, total size, top tags)
+- `search_library` (supports `"quoted phrases"`, `#tag`, `-#tag`, `type:`, `ext:`, `rating:4+`, `is:liked|untagged|inbox`, plus `include_images` for top 4 hits), `inspect_items` (batch fetch up to 6 items + images), `get_item`, `find_similar`, `list_duplicates`
+- `add_comment`, `delete_comment`
 - `list_folders`, `list_tags`, `list_smart_folders`
 - `save_link`, `save_image`, `save_note`
-- `update_item`, `create_folder`, `trash_item`
+- `update_item`, `batch_update_items`, `create_folder`, `update_folder`, `trash_item`, `restore_item`
+
+MCP resources (`kept://context`, `kept://stats`, `kept://folders`, `kept://tags`, `kept://item/{id}`) and prompts (`use-selected-references`, `organize-inbox`, `design-brief-from-collection`) are also exposed.
 
 ## Plugins
 
@@ -96,15 +101,20 @@ accepts local tools and browser extensions, never ordinary web pages.
 | Method | Path | |
 | --- | --- | --- |
 | GET | `/api/ping` | app, version, library, item count |
-| GET | `/api/items` | `q`, `type`, `tag`, `rating`, `color`, `folder`, `smart`, `similar` (an item id), `duplicates=1`, `sort`, `order`, `limit`, `offset` |
+| GET | `/api/context` | live UI view, search query and currently selected items |
+| GET | `/api/stats` | library totals, counts by type, inbox/untagged/liked/duplicates, top tags |
+| GET | `/api/items` | `q`, `url` (exact URL check), `type`, `tag`, `rating`, `color`, `folder`, `smart`, `liked=1`, `untagged=1`, `uncategorized=1`, `hasNotes=1`, `hasUrl=1`, `similar` (an item id), `duplicates=1`, `sort`, `order`, `limit`, `offset` |
 | GET | `/api/items/:id` | one item, with absolute `file` and `thumbnail` paths |
 | GET | `/api/items/:id/thumbnail` | the thumbnail image |
-| PATCH | `/api/items/:id` | `name`, `description`, `notes`, `url`, `rating`, `tags`, `addTags`, `removeTags`, `folders`, `addFolders`, `removeFolders` |
+| PATCH | `/api/items/:id` | `name`, `description`, `notes`, `url`, `rating`, `liked`, `tags`, `addTags`, `removeTags`, `folders`, `addFolders`, `removeFolders` |
+| POST | `/api/items/batch` | `ids`: item ids to update with any `PATCH` fields in one atomic edit |
+| POST | `/api/items/:id/restore` | restore a trashed item |
 | DELETE | `/api/items/:id` | move to trash |
 | POST | `/api/items/:id/comments` | `text`, and an optional area `x`, `y`, `w`, `h` in fractions of the picture |
 | DELETE | `/api/items/:id/comments/:comment` | |
 | GET | `/api/folders`, `/api/smart-folders`, `/api/tags` | |
 | POST | `/api/folders` | `name`, `parent`, `autoTags`, `description` |
+| PATCH | `/api/folders/:id` | `name`, `parent`, `autoTags`, `description`, `color`, `icon` |
 | POST | `/api/save` | `kind`: `image`, `video` or `file` (with `data` as base64, `srcUrl` or `path`), `page` or `link` (with `url` and an optional `screenshot`), or `note` (with `text`). Optional for every kind: `name`, `description`, `tags`, `folders`, `rating`. |
 | POST | `/api/import` | `paths`: files or folders on this PC; optional `allowDuplicate` |
 

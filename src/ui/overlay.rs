@@ -4,7 +4,7 @@ use rune::{Color, Cursor, Cx, El, PopupItem, PopupMenu, ScrollSpec, SurfaceFit, 
 
 use super::icons as ic;
 use super::theme as th;
-use super::widgets::{area, button, danger_button, field, icon_btn, section_label};
+use super::widgets::{area, button, danger_button, field, icon_btn, section_label, stars};
 use super::{Modal, Popover, State, actions, toolbar};
 use crate::filter::{self, View};
 use crate::model::{Kind, RuleField, RuleOp};
@@ -75,7 +75,31 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
     let preview = it.preview.as_deref().map(|p| lib.abs(p));
     drop(lib);
     let (ww, wh) = cx.window_size();
-    let max_pt = (ww.max(wh) * 2.0).min(4096.0) as u32;
+    // `file_scaled` already multiplies by the display scale factor; bucket to fixed sizes so
+    // window resizes don't thrash decodes and HiDPI screens decode at exact native pixels.
+    let stage_pt = (ww - 160.0).max(wh - th::TITLEBAR_H - 48.0);
+    let max_pt: u32 = if stage_pt <= 1024.0 { 1024 } else if stage_pt <= 1536.0 { 1536 } else { 2048 };
+    // Pre-warm the next item's Quick Look image off-thread so pressing Right feels instant.
+    if it.kind == Kind::Image {
+        let (list, _) = s.list();
+        if let Some(i) = list.iter().position(|x| *x == q.id)
+            && let Some(next_id) = list.get(i + 1)
+        {
+            let next_path = {
+                let lib = s.store.lock();
+                lib.get(next_id).filter(|n| n.kind == Kind::Image && n.ext != "svg" && n.ext != "gif").and_then(|n| {
+                    n.preview
+                        .as_deref()
+                        .map(|p| lib.abs(p))
+                        .or_else(|| if crate::library::draws_natively(&n.ext) { lib.file_path(n) } else { None })
+                        .or_else(|| lib.thumb_path(n).filter(|p| !p.to_string_lossy().contains(".src.")))
+                })
+            };
+            if let Some(p) = next_path {
+                let _ = s.image(&p, max_pt);
+            }
+        }
+    }
     let stage = match it.kind {
         Kind::Image => {
             let path = if it.ext == "svg" {
@@ -285,6 +309,29 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .child(text(it.name.clone()).font(th::BODY_M).color(th::white()).truncate().shrink())
                         .child(text(meta).font(th::SMALL).color(th::muted()))
                         .child(el().grow(1.0))
+                        .child({
+                            let rid = it.id.clone();
+                            stars("ql-rating", it.rating, 13.0, move |s: &mut State, v, _| {
+                                let p = crate::library::Patch { rating: Some(v), ..Default::default() };
+                                s.store.edit(|lib| lib.update(&rid, &p));
+                            })
+                        })
+                        .child({
+                            let lid = it.id.clone();
+                            let liked = it.liked;
+                            el().key("ql-like")
+                                .size(28.0, 28.0)
+                                .radius(7.0)
+                                .center()
+                                .role("button")
+                                .label(if liked { "Unlike (L)" } else { "Like (L)" })
+                                .help(if liked { "Unlike (L)" } else { "Like (L)" })
+                                .cursor(Cursor::Pointer)
+                                .hover_fill(th::field())
+                                .press_scale(0.92)
+                                .child(icon(if liked { &ic::HEART_FILLED } else { &ic::HEART }, 15.0).color(if liked { th::like() } else { th::muted() }))
+                                .on_press(move |s: &mut State| actions::set_liked(s, std::slice::from_ref(&lid), !liked))
+                        })
                         .children((it.kind == Kind::Image).then(|| {
                             let n = it.annotations.len();
                             icon_btn("ql-comments", &ic::COMMENT, &if n > 0 { format!("Comments ({n}) · C") } else { "Comments (C)".to_string() }, q.comments, |s: &mut State, _| {
@@ -882,7 +929,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                     },
                 ));
             c.child(section_label("Shortcuts")).child(
-                text("Space  Quick Look  ·  Ctrl+F  Search  ·  F  Filters  ·  I  Inspector  ·  0–5  Rate  ·  T  Tag  ·  Delete  Trash  ·  Ctrl+V  Paste  ·  Ctrl+L  Add link  ·  Ctrl+N  New note  ·  Ctrl+Shift+N  New collection  ·  L  Like  ·  Ctrl+\\  Sidebar  ·  Ctrl+wheel  Thumbnail size")
+                text("Space  Quick Look  ·  Ctrl+F  Search  ·  F  Filters  ·  I  Inspector  ·  0–5  Rate  ·  T  Tag  ·  Delete  Trash  ·  Ctrl+Z  Undo trash  ·  Ctrl+V  Paste  ·  Ctrl+L  Add link  ·  Ctrl+N  New note  ·  Ctrl+Shift+N  New collection  ·  L  Like  ·  Ctrl+\\  Sidebar  ·  Ctrl+wheel  Thumbnail size")
                     .font(th::SMALL.lh(19.0))
                     .color(th::muted())
                     .wrap(),
@@ -925,15 +972,25 @@ fn settings_dialog(s: &State, tab: u8) -> El {
             col()
                 .w_full()
                 .gap(14.0)
-                .child(text("Agents can search your library, read the descriptions you write for them, look at previews and save new finds.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+                .child(text("Agents can see what you have selected in Kept, visually inspect references, read the descriptions you write for them, organize in batches and save new finds.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(if port > 0 { th::ok() } else { th::danger() }))
+                        .child(text(if port > 0 { format!("Live sync active on 127.0.0.1:{port} (MCP also works offline)") } else { "Offline mode (MCP opens your library directly)".into() }).font(th::SMALL).color(th::muted())),
+                )
                 .child(section_label("Claude Code"))
                 .child(code_block("mcp-cc", format!("claude mcp add kept -- \"{exe}\" mcp")))
+                .child(section_label("Codex CLI"))
+                .child(code_block("mcp-codex", format!("codex mcp add kept -- \"{exe}\" mcp")))
                 .child(section_label("Claude Desktop, Cursor and other MCP clients"))
                 .child(code_block("mcp-json", mcp_json))
-                .child(text("Tools: search_library, get_item (with image), list_folders, list_tags, list_smart_folders, save_link, save_image, save_note, update_item, add_comment, find_similar, list_duplicates, create_folder, trash_item.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                .child(text("Tools: get_current_context, get_library_stats, search_library (with images), inspect_items, get_item, list_folders, list_tags, list_smart_folders, save_link, save_image, save_note, update_item, batch_update_items, create_folder, update_folder, add_comment, delete_comment, find_similar, list_duplicates, trash_item, restore_item.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                .child(text("Resources: kept://context, kept://stats, kept://folders, kept://tags, kept://item/{id}  ·  Prompts: use-selected-references, organize-inbox, design-brief-from-collection.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
                 .child(section_label("Local HTTP API"))
                 .child(code_block("api-url", format!("http://127.0.0.1:{}/api", if port > 0 { port } else { crate::server::DEFAULT_PORT })))
-                .child(text("GET /items?q=&type=&tag=&folder=&rating=&color=  ·  GET /items/:id  ·  GET /items/:id/thumbnail  ·  PATCH /items/:id  ·  POST /save  ·  POST /import  ·  POST /items/:id/comments  ·  GET /items?similar=:id, ?duplicates=1  ·  GET /folders, /tags, /smart-folders. Only local tools and browser extensions are allowed; web pages are refused.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                .child(text("GET /context, /stats  ·  GET /items?q=&url=&type=&tag=&folder=&rating=&color=&liked=&untagged=  ·  GET /items/:id  ·  PATCH /items/:id  ·  POST /items/batch  ·  POST /items/:id/restore  ·  POST /save  ·  POST /import  ·  POST /items/:id/comments  ·  GET/POST /folders, PATCH /folders/:id, /tags, /smart-folders.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
         }
     };
     dialog(
@@ -1014,6 +1071,8 @@ fn plugins_tab(s: &State) -> El {
     }
     for p in &s.plugins {
         let pdir = p.dir.clone();
+        let pid = p.id.clone();
+        let is_lib = p.scope == crate::plugins::Scope::Library;
         list = list.child(
             row()
                 .key(format!("plugin-{}", p.id))
@@ -1031,8 +1090,13 @@ fn plugins_tab(s: &State) -> El {
                         .gap(3.0)
                         .child(text(p.name.clone()).font(th::BODY_M).color(th::text()))
                         .child(text(p.description.clone()).font(th::SMALL.lh(17.0)).color(th::muted()).wrap())
-                        .child(text(if p.scope == crate::plugins::Scope::Items { "Right-click items › Plugins" } else { "Runs on the library" }).font(th::TINY).color(th::faint())),
+                        .child(text(if is_lib { "Runs on the library" } else { "Right-click items › Plugins" }).font(th::TINY).color(th::faint())),
                 )
+                .children(is_lib.then(|| {
+                    button(&format!("plugin-run-{}", p.id), "Run", false, move |s: &mut State, tx: &mut Tx| {
+                        actions::run_plugin(s, &pid, tx);
+                    })
+                }))
                 .child(super::widgets::mini_btn(&format!("plugin-open-{}", p.id), &ic::EXTERNAL, "Open its folder", move |_: &mut State, tx: &mut Tx| {
                     let _ = tx.open_path(&pdir);
                 })),

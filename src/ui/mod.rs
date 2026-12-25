@@ -12,7 +12,7 @@ mod toolbar;
 mod widgets;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -160,15 +160,34 @@ pub struct Toast {
     pub text: String,
 }
 
+/// Lightweight summary of a multi-item selection for the inspector, avoiding cloning every
+/// selected `Item` on each frame (critical after Ctrl+A on a large library).
+#[derive(Clone, Debug, Default)]
+pub struct MultiSummary {
+    pub count: usize,
+    pub total_size: u64,
+    pub all_trashed: bool,
+    pub common_tags: Vec<String>,
+    pub previews: Vec<(Kind, Option<PathBuf>)>,
+}
+
 /// Derived data the view rebuilds when the library or the view settings change.
 #[derive(Default)]
 pub struct Cache {
     pub key: Option<(u64, View, Filters, Sort)>,
     pub list: Rc<Vec<String>>,
+    pub indices: Rc<Vec<usize>>,
     pub counts_rev: Option<u64>,
     pub counts: Rc<Counts>,
+    pub tags_rev: Option<u64>,
+    pub tag_counts: Rc<Vec<(String, usize)>>,
     pub grid_key: Option<(u64, u32, u32, Layout, usize)>,
     pub grid: Option<Rc<GridModel>>,
+    pub multi_key: Option<(u64, u64, usize)>,
+    pub multi: Option<Rc<MultiSummary>>,
+    pub sel_set_key: Option<(u64, usize)>,
+    pub sel_set: HashSet<String>,
+    pub ctx_key: Option<(u64, usize, View, String)>,
 }
 
 pub struct State {
@@ -184,6 +203,9 @@ pub struct State {
     pub show_inspector: bool,
     pub show_sidebar: bool,
     pub selection: Vec<String>,
+    pub selection_rev: u64,
+    /// Most recently trashed item ids, for Ctrl+Z undo.
+    pub last_trashed: Vec<String>,
     pub anchor: Option<String>,
     pub search: TextEdit,
     pub search_open: bool,
@@ -203,9 +225,10 @@ pub struct State {
     pub waker: Option<Waker>,
     pub handle: Option<AppHandle<State>>,
     pub cache: RefCell<Cache>,
-    /// Image handles the view asked for, with the frame that last used each; handles unused
-    /// for a few frames are dropped once there are many, so the decoder can free their pixels.
-    pub handles: RefCell<HashMap<(PathBuf, u32), (Image, u64)>>,
+    /// Image handles the view asked for, with `(image, last_used_frame, est_bytes)`.
+    /// Large Quick Look handles are dropped promptly; grid thumbnails are evicted by memory
+    /// budget so RAM/VRAM stays bounded.
+    pub handles: RefCell<HashMap<(PathBuf, u32), (Image, u64, usize)>>,
     pub frame: std::cell::Cell<u64>,
     /// Device pixels per point, for sizing decodes.
     pub scale: std::cell::Cell<f32>,
@@ -239,6 +262,8 @@ impl State {
             show_filter_bar: false,
             show_sidebar: true,
             selection: Vec::new(),
+            selection_rev: 0,
+            last_trashed: Vec::new(),
             anchor: None,
             search: TextEdit::default(),
             search_open: false,
@@ -269,16 +294,17 @@ impl State {
         s
     }
 
-    /// The visible item ids, in order, and the sidebar counts.
-    pub fn list(&self) -> (Rc<Vec<String>>, Rc<Counts>) {
+    /// The visible item ids, their library indices, and the sidebar counts.
+    pub fn list_with_indices(&self) -> (Rc<Vec<String>>, Rc<Vec<usize>>, Rc<Counts>) {
         let lib = self.store.lock();
         let key = (lib.rev, self.view.clone(), self.filters.clone(), self.sort);
         let mut c = self.cache.borrow_mut();
-        let timing = std::env::var_os("KEPT_TIMING").is_some();
+        let timing = crate::media::timing();
         if c.key.as_ref() != Some(&key) {
             let t = std::time::Instant::now();
             let idx = filter::query(&lib, &self.view, &self.filters, self.sort);
-            c.list = Rc::new(idx.into_iter().map(|i| lib.data.items[i].id.clone()).collect());
+            c.list = Rc::new(idx.iter().map(|&i| lib.data.items[i].id.clone()).collect());
+            c.indices = Rc::new(idx);
             c.key = Some(key);
             if timing {
                 eprintln!("kept: query {} items in {:?}", c.list.len(), t.elapsed());
@@ -292,7 +318,85 @@ impl State {
                 eprintln!("kept: counts in {:?}", t.elapsed());
             }
         }
-        (c.list.clone(), c.counts.clone())
+        (c.list.clone(), c.indices.clone(), c.counts.clone())
+    }
+
+    /// The visible item ids, in order, and the sidebar counts.
+    pub fn list(&self) -> (Rc<Vec<String>>, Rc<Counts>) {
+        let (list, _, counts) = self.list_with_indices();
+        (list, counts)
+    }
+
+    /// Cached sorted `(tag, count)` list, rebuilt only when the library changes.
+    pub fn tag_counts(&self) -> Rc<Vec<(String, usize)>> {
+        let lib = self.store.lock();
+        let mut c = self.cache.borrow_mut();
+        if c.tags_rev != Some(lib.rev) {
+            c.tag_counts = Rc::new(lib.tag_counts());
+            c.tags_rev = Some(lib.rev);
+        }
+        c.tag_counts.clone()
+    }
+
+    /// O(1) membership check for large selections (linear scan for <= 8 items).
+    pub fn is_selected(&self, id: &str) -> bool {
+        let n = self.selection.len();
+        if n == 0 {
+            return false;
+        }
+        if n <= 8 {
+            return self.selection.iter().any(|x| x == id);
+        }
+        let mut c = self.cache.borrow_mut();
+        let key = (self.selection_rev, n);
+        if c.sel_set_key != Some(key) {
+            c.sel_set = self.selection.iter().cloned().collect();
+            c.sel_set_key = Some(key);
+        }
+        c.sel_set.contains(id)
+    }
+
+    pub fn selection_changed(&mut self) {
+        self.selection_rev = self.selection_rev.wrapping_add(1);
+    }
+
+    pub fn clear_caches(&mut self) {
+        *self.cache.borrow_mut() = Cache::default();
+        self.handles.borrow_mut().clear();
+    }
+
+    /// Mirror the active view, search and selection into `Store` so agents calling
+    /// `get_current_context` / `GET /api/context` see what the user has open.
+    fn sync_ui_context(&self) {
+        let key = (self.selection_rev, self.selection.len(), self.view.clone(), self.filters.query.clone());
+        let mut c = self.cache.borrow_mut();
+        if c.ctx_key.as_ref() == Some(&key) {
+            return;
+        }
+        c.ctx_key = Some(key);
+        drop(c);
+        let view_kind = match &self.view {
+            View::All => "all".into(),
+            View::Uncategorized => "inbox".into(),
+            View::Untagged => "untagged".into(),
+            View::Recent => "recent".into(),
+            View::Likes => "likes".into(),
+            View::Trash => "trash".into(),
+            View::AllTags => "tags".into(),
+            View::Folder(id) => format!("folder:{id}"),
+            View::Smart(id) => format!("smart:{id}"),
+            View::Tag(t) => format!("tag:{t}"),
+            View::Duplicates => "duplicates".into(),
+            View::Similar(id) => format!("similar:{id}"),
+        };
+        let view_label = toolbar::view_title(self);
+        self.store.set_ui_context(crate::library::UiContext {
+            view: view_kind,
+            view_label,
+            search: self.filters.query.clone(),
+            selection: self.selection.iter().take(50).cloned().collect(),
+            window_open: true,
+        });
     }
 
     /// An image handle for a file, decoded off the UI thread at `max_pt` points (times the
@@ -301,23 +405,63 @@ impl State {
         let cache = self.images.as_ref()?;
         let frame = self.frame.get();
         let scale = self.scale.get();
+        let est_bytes = if max_pt == 0 {
+            16 * 1024 * 1024
+        } else {
+            let px = ((max_pt as f32 * scale).round() as usize).clamp(32, 4096);
+            px * px * 4
+        };
         let mut h = self.handles.borrow_mut();
         let key = (path.to_path_buf(), max_pt);
         let e = h.entry(key).or_insert_with(|| {
             let img = if max_pt == 0 { cache.file(path, 512.0, 2.0) } else { cache.file_scaled(path, max_pt as f32, scale) };
-            (img, frame)
+            (img, frame, est_bytes)
         });
         e.1 = frame;
         Some(e.0.clone())
     }
 
-    /// Called once per view build: drop handles nothing has drawn for a while.
+    /// Drop full-size Quick Look handles immediately (called when Quick Look closes).
+    pub fn evict_large_images(&self) {
+        self.handles.borrow_mut().retain(|(_, max_pt), _| *max_pt > 0 && *max_pt <= 800);
+    }
+
+    /// Called once per view build: drop large handles promptly and keep grid thumbnails inside
+    /// a memory budget so scrolling a huge library never bloats RAM/VRAM.
     fn sweep_images(&self) {
+        const BUDGET_BYTES: usize = 140 * 1024 * 1024;
+        const MAX_HANDLES: usize = 320;
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         let mut h = self.handles.borrow_mut();
-        if h.len() > 700 {
-            h.retain(|_, (_, used)| frame.saturating_sub(*used) < 3);
+        // Large Quick Look / full-size decodes free as soon as they're off-screen.
+        h.retain(|(_, max_pt), (_, used, _)| {
+            if *max_pt == 0 || *max_pt > 800 {
+                frame.saturating_sub(*used) < 2
+            } else {
+                true
+            }
+        });
+        let total_bytes: usize = h.values().map(|(_, _, b)| *b).sum();
+        if total_bytes > BUDGET_BYTES || h.len() > MAX_HANDLES {
+            // Evict least-recently-used off-screen thumbnails until back under budget.
+            let mut candidates: Vec<((PathBuf, u32), u64, usize)> = h
+                .iter()
+                .filter(|(_, (_, used, _))| frame.saturating_sub(*used) >= 2)
+                .map(|(k, (_, used, b))| (k.clone(), *used, *b))
+                .collect();
+            candidates.sort_by_key(|(_, used, _)| *used);
+            let mut cur_bytes = total_bytes;
+            let mut cur_len = h.len();
+            for (k, _, b) in candidates {
+                if cur_bytes <= BUDGET_BYTES * 3 / 4 && cur_len <= MAX_HANDLES * 3 / 4 {
+                    break;
+                }
+                if h.remove(&k).is_some() {
+                    cur_bytes = cur_bytes.saturating_sub(b);
+                    cur_len = cur_len.saturating_sub(1);
+                }
+            }
         }
     }
 
@@ -340,12 +484,14 @@ impl State {
     pub fn set_view(&mut self, v: View) {
         self.view = v;
         self.selection.clear();
+        self.selection_changed();
         self.anchor = None;
         self.load_inspector();
     }
 
     pub fn select_only(&mut self, id: &str) {
         self.selection = vec![id.to_string()];
+        self.selection_changed();
         self.anchor = Some(id.to_string());
         self.load_inspector();
     }
@@ -375,6 +521,7 @@ impl State {
         let Some(it) = lib.get(&id) else {
             drop(lib);
             self.selection.retain(|s| s != &id);
+            self.selection_changed();
             self.ins.id = None;
             return;
         };
@@ -444,6 +591,7 @@ impl State {
                     let n = ids.len();
                     if n > 0 {
                         s.selection = ids.clone();
+                        s.selection_changed();
                         s.anchor = ids.last().cloned();
                         s.load_inspector();
                     }
@@ -496,9 +644,53 @@ impl State {
         }
     }
 
-    pub fn selected_items(&self) -> Vec<crate::model::Item> {
+    pub fn first_selected_item(&self) -> Option<crate::model::Item> {
+        let id = self.selection.first()?;
+        self.store.lock().get(id).cloned()
+    }
+
+    /// Cached summary for multi-selection in the inspector (zero full-item cloning).
+    pub fn multi_summary(&self) -> Rc<MultiSummary> {
         let lib = self.store.lock();
-        self.selection.iter().filter_map(|id| lib.get(id).cloned()).collect()
+        let key = (lib.rev, self.selection_rev, self.selection.len());
+        let mut c = self.cache.borrow_mut();
+        if c.multi_key == Some(key)
+            && let Some(m) = &c.multi
+        {
+            return m.clone();
+        }
+        let mut count = 0usize;
+        let mut total_size = 0u64;
+        let mut all_trashed = true;
+        let mut common_tags: Option<Vec<String>> = None;
+        let mut previews = Vec::with_capacity(4);
+        for id in &self.selection {
+            let Some(it) = lib.get(id) else { continue };
+            count += 1;
+            total_size += it.size;
+            if it.deleted.is_none() {
+                all_trashed = false;
+            }
+            match &mut common_tags {
+                None => common_tags = Some(it.tags.clone()),
+                Some(tags) if !tags.is_empty() => tags.retain(|t| it.has_tag(t)),
+                _ => {}
+            }
+            if previews.len() < 4 {
+                let thumb = lib.thumb_path(it).filter(|p| !p.to_string_lossy().contains(".src."));
+                previews.push((it.kind, thumb));
+            }
+        }
+        let summary = Rc::new(MultiSummary {
+            count,
+            total_size,
+            all_trashed: count > 0 && all_trashed,
+            common_tags: common_tags.unwrap_or_default(),
+            previews,
+        });
+        c.multi = Some(summary.clone());
+        c.multi_key = Some(key);
+        summary
     }
 }
 
@@ -529,7 +721,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         s.handles.borrow_mut().clear();
     }
     s.sweep_images();
-    let (list, counts) = s.list();
+    s.sync_ui_context();
+    let (list, indices, counts) = s.list_with_indices();
     let main = col()
         .key("main")
         .grow(1.0)
@@ -537,9 +730,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.0)
         .h_full()
         .fill(theme::bg())
-        .child(toolbar::toolbar(s, cx, &list))
+        .child(toolbar::toolbar(s, cx, &list, &counts))
         .children(s.show_filter_bar.then(|| toolbar::filter_bar(s)))
-        .child(grid::grid(s, cx, &list));
+        .child(grid::grid(s, cx, &list, &indices));
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
     if s.show_sidebar {
         body = body.child(sidebar::sidebar(s, cx, &counts));
@@ -772,6 +965,9 @@ pub fn run() {
         s.quick = None;
         s.popover = None;
         s.handles.borrow_mut().clear();
+        let mut ctx = s.store.ui_context();
+        ctx.window_open = false;
+        s.store.set_ui_context(ctx);
         s.save_settings();
         s.store.save_now();
         if !s.settings.close_to_tray && !rune::quitting() {

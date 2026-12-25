@@ -99,32 +99,59 @@ pub fn composite(path: &Path, min_side: u32) -> Option<(RgbaImage, (u32, u32))> 
     }
 
     // The sampled rows of each channel, as 8-bit values.
+    // Read in 2 MB contiguous chunks rather than one seek_read syscall per row (which would
+    // otherwise issue 6,000+ Windows kernel calls on a 3000×2000 RGB document).
     let mut planes = vec![vec![0u8; ow as usize * oh as usize]; used];
-    let mut packed = Vec::new();
+    let mut chunk_buf = Vec::new();
+    let mut chunk_start = 0u64;
+    let mut chunk_end = 0u64;
     let mut row = vec![0u8; row_bytes];
+    const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
     for (c, plane) in planes.iter_mut().enumerate() {
+        let chan_end = {
+            let last_r = c * h as usize + ((oh - 1) * step) as usize;
+            offsets[last_r] + u64::from(lengths[last_r])
+        };
         for oy in 0..oh {
             let r = c * h as usize + (oy * step) as usize;
             let (o, l) = (offsets[r], lengths[r] as usize);
-            if compression == 1 {
-                packed.resize(l, 0);
-                read_at(&f, &mut packed, o)?;
-                unpack_bits(&packed, &mut row)?;
-            } else {
-                read_at(&f, &mut row, o)?;
+            let need_end = o + l as u64;
+            if o < chunk_start || need_end > chunk_end {
+                let to_read = (chan_end.saturating_sub(o)).min(CHUNK_SIZE.max(l as u64)) as usize;
+                chunk_buf.resize(to_read, 0);
+                read_at(&f, &mut chunk_buf, o)?;
+                chunk_start = o;
+                chunk_end = o + to_read as u64;
             }
+            let rel = (o - chunk_start) as usize;
+            let src_slice = &chunk_buf[rel..rel + l];
+            let row_slice: &[u8] = if compression == 1 {
+                unpack_bits(src_slice, &mut row)?;
+                &row
+            } else {
+                src_slice
+            };
             let out = &mut plane[(oy * ow) as usize..((oy + 1) * ow) as usize];
-            for (ox, v) in out.iter_mut().enumerate() {
-                let x = ox * step as usize * bytes;
-                *v = match depth {
-                    8 => row[x],
-                    16 => row[x],
-                    _ => {
-                        // 32-bit documents are linear light: give them a display gamma.
-                        let lin = f32::from_be_bytes([row[x], row[x + 1], row[x + 2], row[x + 3]]).clamp(0.0, 1.0);
-                        (lin.powf(1.0 / 2.2) * 255.0 + 0.5) as u8
+            match depth {
+                8 | 16 => {
+                    if step == 1 && bytes == 1 {
+                        out.copy_from_slice(&row_slice[..ow as usize]);
+                    } else {
+                        let stride = step as usize * bytes;
+                        for (ox, v) in out.iter_mut().enumerate() {
+                            *v = row_slice[ox * stride];
+                        }
                     }
-                };
+                }
+                _ => {
+                    let stride = step as usize * bytes;
+                    for (ox, v) in out.iter_mut().enumerate() {
+                        let x = ox * stride;
+                        // 32-bit documents are linear light: give them a display gamma.
+                        let lin = f32::from_be_bytes([row_slice[x], row_slice[x + 1], row_slice[x + 2], row_slice[x + 3]]).clamp(0.0, 1.0);
+                        *v = (lin.powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+                    }
+                }
             }
         }
     }

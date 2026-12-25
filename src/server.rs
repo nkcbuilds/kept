@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -39,13 +40,30 @@ pub fn start(store: Store) {
         eprintln!("kept: no free port for the local API in {DEFAULT_PORT}..{}", DEFAULT_PORT + PORT_RANGE);
         return;
     };
+    let active = Arc::new((Mutex::new(0usize), Condvar::new()));
+    const MAX_CONCURRENT: usize = 16;
     std::thread::Builder::new()
         .name("kept-api".into())
         .spawn(move || {
             for conn in listener.incoming().flatten() {
+                // Cap concurrent request handlers so a 100-image batch from the extension
+                // doesn't spawn 100 simultaneous decode threads and spike memory.
+                {
+                    let (lock, cvar) = &*active;
+                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *n >= MAX_CONCURRENT {
+                        n = cvar.wait(n).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *n += 1;
+                }
                 let store = store.clone();
+                let active = active.clone();
                 std::thread::spawn(move || {
                     let _ = handle(conn, &store);
+                    let (lock, cvar) = &*active;
+                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *n = n.saturating_sub(1);
+                    cvar.notify_one();
                 });
             }
         })
@@ -89,8 +107,11 @@ fn allowed_origin(origin: Option<&str>) -> bool {
 }
 
 fn allowed_host(host: &str) -> bool {
+    if host.is_empty() || host == "[::1]" || host.starts_with("[::1]:") {
+        return true;
+    }
     let h = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "[::1]"
+    h == "127.0.0.1" || h == "localhost"
 }
 
 fn read_req(stream: &mut TcpStream) -> Result<Req, String> {
@@ -190,8 +211,15 @@ fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8], origin
         ));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
+    if body.len() <= 256 * 1024 {
+        let mut buf = Vec::with_capacity(head.len() + body.len());
+        buf.extend_from_slice(head.as_bytes());
+        buf.extend_from_slice(body);
+        let _ = stream.write_all(&buf);
+    } else {
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+    }
     let _ = stream.flush();
 }
 
@@ -201,6 +229,7 @@ fn send_json(stream: &mut TcpStream, status: u16, v: &Value, origin: Option<&str
 }
 
 fn handle(mut stream: TcpStream, store: &Store) -> Result<(), String> {
+    let _ = stream.set_nodelay(true);
     let req = read_req(&mut stream)?;
     let origin = req.origin.clone();
     if !allowed_origin(origin.as_deref()) || !allowed_host(&req.host) {
@@ -249,6 +278,62 @@ fn route(req: &Req, store: &Store) -> R {
                 "port": port(),
             })))
         }
+        ("GET", ["stats"]) => {
+            let lib = store.lock();
+            let c = filter::counts(&lib);
+            let top_tags: Vec<Value> = lib
+                .tag_counts()
+                .into_iter()
+                .take(25)
+                .map(|(t, n)| json!({ "tag": t, "count": n }))
+                .collect();
+            let by_type = json!({
+                "image": c.kinds[0],
+                "video": c.kinds[1],
+                "audio": c.kinds[2],
+                "link": c.kinds[3],
+                "note": c.kinds[4],
+                "file": c.kinds[5],
+            });
+            Ok(Reply::Json(json!({
+                "library": lib.data.name,
+                "libraryPath": lib.root.to_string_lossy(),
+                "items": c.all,
+                "inbox": c.uncategorized,
+                "untagged": c.untagged,
+                "recent": c.recent,
+                "liked": c.liked,
+                "trash": c.trash,
+                "duplicates": c.duplicates,
+                "folders": lib.data.folders.len(),
+                "smartFolders": lib.data.smart_folders.len(),
+                "tags": c.tags,
+                "sizeBytes": c.size,
+                "byType": by_type,
+                "topTags": top_tags,
+            })))
+        }
+        ("GET", ["context"]) => {
+            let ctx = store.ui_context();
+            let lib = store.lock();
+            let selected: Vec<Value> = ctx
+                .selection
+                .iter()
+                .take(50)
+                .filter_map(|id| lib.get(id))
+                .map(|it| lib.public_item(it))
+                .collect();
+            Ok(Reply::Json(json!({
+                "library": lib.data.name,
+                "libraryPath": lib.root.to_string_lossy(),
+                "windowOpen": ctx.window_open,
+                "view": ctx.view,
+                "viewLabel": ctx.view_label,
+                "search": ctx.search,
+                "selectionCount": ctx.selection.len(),
+                "selectedItems": selected,
+            })))
+        }
         ("GET", ["folders"]) => Ok(Reply::Json(store.lock().public_folders())),
         // The 0.1 extension asked for "collections".
         ("GET", ["collections"]) => {
@@ -291,6 +376,48 @@ fn route(req: &Req, store: &Store) -> R {
             }
             Ok(Reply::Json(json!({ "ok": true, "id": id })))
         }
+        ("PATCH", ["folders", id]) => {
+            let b = body_json(req)?;
+            let found = store.edit(|lib| {
+                let target = lib
+                    .data
+                    .folders
+                    .iter()
+                    .find(|f| f.id == *id || f.name.eq_ignore_ascii_case(id))
+                    .map(|f| f.id.clone());
+                let Some(fid) = target else { return None };
+                if let Some(parent_v) = b.get("parent") {
+                    let parent_id = parent_v
+                        .as_str()
+                        .filter(|p| !p.is_empty())
+                        .and_then(|p| lib.resolve_folders(&[p.to_string()]).into_iter().next());
+                    lib.move_folder(&fid, parent_id.as_deref());
+                }
+                if let Some(f) = lib.folder_mut(&fid) {
+                    if let Some(name) = b["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        f.name = name.to_string();
+                    }
+                    if let Some(desc) = b["description"].as_str() {
+                        f.description = desc.trim().to_string();
+                    }
+                    if let Some(tags) = b["autoTags"].as_array() {
+                        let tags: Vec<String> = tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+                        f.auto_tags = crate::library::clean_tags(tags);
+                    }
+                    if let Some(color) = b["color"].as_str() {
+                        f.color = color.trim().to_string();
+                    }
+                    if let Some(icon) = b["icon"].as_str() {
+                        f.icon = icon.trim().to_string();
+                    }
+                }
+                Some(fid)
+            });
+            let Some(fid) = found else {
+                return Err((404, "No such folder".into()));
+            };
+            Ok(Reply::Json(json!({ "ok": true, "id": fid })))
+        }
         ("GET", ["smart-folders"]) => {
             let lib = store.lock();
             let c = filter::counts(&lib);
@@ -332,10 +459,30 @@ fn route(req: &Req, store: &Store) -> R {
             };
             Ok(Reply::Bytes(ctype.into(), bytes))
         }
+        ("POST", ["items", "batch"]) => {
+            let b = body_json(req)?;
+            let ids = str_list(&b["ids"]);
+            if ids.is_empty() {
+                return Err(bad("ids is required"));
+            }
+            let updated = store.edit(|lib| {
+                let patch = patch_from_json(lib, &b);
+                let mut n = 0usize;
+                for id in &ids {
+                    if lib.update(id, &patch) {
+                        n += 1;
+                    }
+                }
+                n
+            });
+            Ok(Reply::Json(json!({ "ok": true, "updated": updated })))
+        }
         ("PATCH", ["items", id]) => {
             let b = body_json(req)?;
-            let patch = store.edit(|lib| patch_from_json(lib, &b));
-            let ok = store.edit(|lib| lib.update(id, &patch));
+            let ok = store.edit(|lib| {
+                let patch = patch_from_json(lib, &b);
+                lib.update(id, &patch)
+            });
             if !ok {
                 return Err((404, "No such item".into()));
             }
@@ -370,6 +517,20 @@ fn route(req: &Req, store: &Store) -> R {
                 }
             });
             Ok(Reply::Json(json!({ "ok": true })))
+        }
+        ("POST", ["items", id, "restore"]) => {
+            let exists = store.edit(|lib| {
+                if lib.get(id).is_none() {
+                    return false;
+                }
+                lib.restore(&[id.to_string()]);
+                true
+            });
+            if !exists {
+                return Err((404, "No such item".into()));
+            }
+            let lib = store.lock();
+            Ok(Reply::Json(lib.get(id).map(|it| lib.public_item(it)).unwrap_or(Value::Null)))
         }
         ("DELETE", ["items", id]) => {
             store.edit(|lib| lib.trash(&[id.to_string()]));
@@ -463,8 +624,37 @@ fn patch_from_json(lib: &mut crate::library::Library, b: &Value) -> Patch {
     p
 }
 
+fn normalize_url_for_match(u: &str) -> String {
+    let mut s = u.trim().to_string();
+    if let Some((before, _)) = s.split_once('#') {
+        s = before.to_string();
+    }
+    while s.ends_with('/') && s.len() > 8 {
+        s.pop();
+    }
+    s
+}
+
 fn search(store: &Store, req: &Req) -> Value {
     let lib = store.lock();
+    // Exact URL lookup (ignoring hash fragment & trailing slash), used by the browser extension
+    // to detect whether the active tab is already saved in Kept.
+    if let Some(want_url) = req.q("url").filter(|u| !u.trim().is_empty()) {
+        let want = normalize_url_for_match(want_url);
+        let hits: Vec<Value> = lib
+            .data
+            .items
+            .iter()
+            .filter(|it| {
+                it.is_live()
+                    && ((!it.url.is_empty() && normalize_url_for_match(&it.url).eq_ignore_ascii_case(&want))
+                        || (!it.source_url.is_empty() && normalize_url_for_match(&it.source_url).eq_ignore_ascii_case(&want)))
+            })
+            .take(20)
+            .map(|it| lib.public_item(it))
+            .collect();
+        return json!({ "count": hits.len(), "total": hits.len(), "items": hits });
+    }
     let mut f = Filters { query: req.q("q").unwrap_or("").to_string(), ..Default::default() };
     if let Some(k) = req.q("type").and_then(Kind::parse) {
         f.kinds.push(k);
@@ -478,6 +668,12 @@ fn search(store: &Store, req: &Req) -> Value {
     if let Some(c) = req.q("color").filter(|c| !c.is_empty()) {
         f.color = Some(c.to_string());
     }
+    let flag = |k: &str| req.q(k).is_some_and(|v| v == "1" || v == "true");
+    f.liked_only = flag("liked");
+    f.untagged_only = flag("untagged");
+    f.uncategorized_only = flag("uncategorized");
+    f.has_notes = flag("hasNotes");
+    f.has_url = flag("hasUrl");
     let view = match req.q("folder").or(req.q("collection")).filter(|s| !s.is_empty()) {
         Some(name) => match lib.data.folders.iter().find(|x| x.id == name || x.name.eq_ignore_ascii_case(name)) {
             Some(fd) => View::Folder(fd.id.clone()),
@@ -514,6 +710,8 @@ fn save(store: &Store, req: &Req) -> R {
     let from_ext = req.origin.is_some();
     let opts = opts_from_json(store, &b, if from_ext { "extension" } else { "agent" });
     let kind = b["kind"].as_str().unwrap_or("link");
+    let inline = !store.has_media_workers();
+    let dup_before = store.lock().dup_hits;
     let id = match kind {
         "image" | "video" | "file" => {
             if let Some(data) = b["data"].as_str().filter(|d| !d.is_empty()) {
@@ -521,12 +719,24 @@ fn save(store: &Store, req: &Req) -> R {
                 let filename = b["filename"].as_str();
                 let mime = b["mime"].as_str();
                 let id = store.add_bytes(&bytes, filename, mime, &opts).map_err(|e| (500, e.to_string()))?;
-                store.process(&id);
+                if inline {
+                    crate::media::process(store, &id);
+                } else {
+                    store.process(&id);
+                }
                 id
             } else if let Some(src) = b["srcUrl"].as_str().filter(|s| !s.is_empty()) {
-                ops::save_url(store, src, Some(&opts.url), &opts).map_err(bad)?
+                let id = ops::save_url(store, src, Some(&opts.url), &opts).map_err(bad)?;
+                if inline {
+                    crate::media::process(store, &id);
+                }
+                id
             } else if let Some(path) = b["path"].as_str() {
-                ops::import_paths(store, &[path.into()], &opts).into_iter().next().ok_or_else(|| bad("could not import that path"))?
+                let id = ops::import_paths(store, &[path.into()], &opts).into_iter().next().ok_or_else(|| bad("could not import that path"))?;
+                if inline && store.lock().get(&id).is_some_and(|it| it.thumb.is_none() && !it.thumb_failed) {
+                    crate::media::process(store, &id);
+                }
+                id
             } else {
                 return Err(bad("data, srcUrl or path is required"));
             }
@@ -542,7 +752,11 @@ fn save(store: &Store, req: &Req) -> R {
             }
             let id = store.edit(|lib| lib.add_link(&target, &o));
             let shot = b["screenshot"].as_str().and_then(b64_decode);
-            ops::enrich_link(store, &id, shot);
+            if inline {
+                ops::enrich_link_sync(store, &id, shot, true);
+            } else {
+                ops::enrich_link(store, &id, shot);
+            }
             id
         }
         "note" => {
@@ -555,8 +769,9 @@ fn save(store: &Store, req: &Req) -> R {
         _ => return Err(bad("Unknown kind (use image, video, file, page, link or note)")),
     };
     let lib = store.lock();
+    let reused = lib.dup_hits > dup_before;
     let item = lib.get(&id).map(|it| lib.public_item(it)).unwrap_or(Value::Null);
-    Ok(Reply::Json(json!({ "ok": true, "item": item })))
+    Ok(Reply::Json(json!({ "ok": true, "reused": reused, "item": item })))
 }
 
 /// Decode standard or URL-safe base64, ignoring a `data:...;base64,` prefix and whitespace.
@@ -606,6 +821,72 @@ mod tests {
         assert!(allowed_origin(Some("chrome-extension://abc")));
         assert!(!allowed_origin(Some("https://evil.example")));
         assert!(allowed_host("127.0.0.1:47821"));
+        assert!(allowed_host("[::1]"));
+        assert!(allowed_host("[::1]:47821"));
         assert!(!allowed_host("evil.example:47821"));
+    }
+
+    #[test]
+    fn context_batch_and_filters() {
+        let dir = std::env::temp_dir().join(format!("kept-srv-test-{}", crate::library::new_id()));
+        let lib = crate::library::Library::open(&dir).unwrap();
+        let store = Store::new(lib);
+        let id1 = store.edit(|l| l.add_note("First note", &AddOpts::default()));
+        let id2 = store.edit(|l| l.add_note("Second note", &AddOpts::default()));
+        store.set_ui_context(crate::library::UiContext {
+            view: "all".into(),
+            view_label: "Test".into(),
+            search: "note".into(),
+            selection: vec![id1.clone()],
+            window_open: true,
+        });
+
+        // GET /api/context reflects live selection
+        let ctx = route_json(&Req::new("GET", "/api/context", "", Vec::new()), &store).unwrap();
+        assert_eq!(ctx["selectionCount"], 1);
+        assert_eq!(ctx["selectedItems"][0]["id"], id1);
+
+        // POST /api/items/batch updates multiple items atomically
+        let body = serde_json::to_vec(&json!({ "ids": [id1, id2], "addTags": ["hero"], "liked": true, "rating": 5 })).unwrap();
+        let res = route_json(&Req::new("POST", "/api/items/batch", "", body), &store).unwrap();
+        assert_eq!(res["updated"], 2);
+
+        // GET /api/items?liked=1 finds both
+        let liked = route_json(&Req::new("GET", "/api/items", "liked=1", Vec::new()), &store).unwrap();
+        assert_eq!(liked["total"], 2);
+
+        // GET /api/stats summarizes the library
+        let stats = route_json(&Req::new("GET", "/api/stats", "", Vec::new()), &store).unwrap();
+        assert_eq!(stats["liked"], 2);
+        assert!(stats["items"].as_u64().unwrap() >= 2);
+
+        // Exact URL check ignores trailing slash & hash fragment
+        let link_id = store.edit(|l| l.add_link("https://example.com/design/", &AddOpts::default()));
+        let by_url = route_json(&Req::new("GET", "/api/items", "url=https%3A%2F%2Fexample.com%2Fdesign%23hero", Vec::new()), &store).unwrap();
+        assert_eq!(by_url["total"], 1);
+        assert_eq!(by_url["items"][0]["id"], link_id);
+
+        // PATCH /api/folders/:id updates folder name, description & autoTags
+        let fid = store.edit(|l| l.create_folder("Temp", None));
+        let fbody = serde_json::to_vec(&json!({ "name": "Renamed", "description": "UI shots", "autoTags": ["ui"] })).unwrap();
+        route_json(&Req::new("PATCH", &format!("/api/folders/{fid}"), "", fbody), &store).unwrap();
+        assert_eq!(store.lock().folder(&fid).unwrap().name, "Renamed");
+        assert_eq!(store.lock().folder(&fid).unwrap().description, "UI shots");
+
+        // Trash + POST /api/items/:id/restore round-trip
+        route_json(&Req::new("DELETE", &format!("/api/items/{id2}"), "", Vec::new()), &store).unwrap();
+        assert!(store.lock().get(&id2).unwrap().deleted.is_some());
+        route_json(&Req::new("POST", &format!("/api/items/{id2}/restore"), "", Vec::new()), &store).unwrap();
+        assert!(store.lock().get(&id2).unwrap().is_live());
+
+        // Compact save + reopen round-trips all fields losslessly
+        store.save_now();
+        let reopened = crate::library::Library::open(&dir).unwrap();
+        let it = reopened.get(&id1).unwrap();
+        assert!(it.liked);
+        assert_eq!(it.rating, 5);
+        assert!(it.has_tag("hero"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

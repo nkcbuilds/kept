@@ -49,8 +49,8 @@
       // A page's CSP can refuse extension fonts; the system font takes over.
     }
   }
-  // Build the root while the page is idle so the stylesheet is in before anything shows.
-  (window.requestIdleCallback || setTimeout)(() => ui());
+  // Shadow root and fonts are created lazily on first hover/toast/menu/batch so tabs where
+  // Kept isn't used incur zero DOM or font memory overhead.
 
   // ---------- collections ----------
   let folderCache = null;
@@ -114,8 +114,46 @@
   }
 
   // ---------- media helpers ----------
+  // Pick the highest-resolution candidate from a srcset string (e.g. Dribbble/Awwwards/Framer
+  // 2x or 1600w assets) instead of saving a small fallback thumbnail.
+  function bestFromSrcset(srcset) {
+    if (!srcset) return '';
+    let bestUrl = '';
+    let bestScore = -1;
+    // Split candidates while tolerating commas inside URLs (e.g. Cloudinary / Imgix transforms).
+    for (const part of srcset.trim().split(/,(?=\s*(?:https?:|\/|\.|data:))/)) {
+      const tokens = part.trim().split(/\s+/);
+      if (!tokens[0]) continue;
+      const desc = tokens[1] || '1x';
+      let score = 1;
+      if (desc.endsWith('w')) score = parseFloat(desc) || 1;
+      else if (desc.endsWith('x')) score = (parseFloat(desc) || 1) * 1000;
+      if (score > bestScore) {
+        bestScore = score;
+        bestUrl = tokens[0];
+      }
+    }
+    if (!bestUrl) return '';
+    try {
+      return new URL(bestUrl, location.href).href;
+    } catch {
+      return bestUrl;
+    }
+  }
+  function bestImgSrc(img) {
+    // Check <picture><source srcset> first (skipping AVIF/unsupported only if browser didn't pick it?
+    // Kept decodes WebP/AVIF/JPEG/PNG natively via WIC, so highest resolution wins).
+    const pic = img.parentElement && img.parentElement.tagName === 'PICTURE' ? img.parentElement : null;
+    if (pic) {
+      for (const s of pic.querySelectorAll('source[srcset]')) {
+        const u = bestFromSrcset(s.getAttribute('srcset'));
+        if (u) return u;
+      }
+    }
+    return bestFromSrcset(img.getAttribute('srcset')) || img.currentSrc || img.src || '';
+  }
   function mediaSrc(m) {
-    if (m.tagName === 'IMG') return m.currentSrc || m.src;
+    if (m.tagName === 'IMG') return bestImgSrc(m);
     if (m.tagName === 'VIDEO') return m.currentSrc || m.src || (m.querySelector('source') || {}).src || '';
     return '';
   }
@@ -532,7 +570,7 @@
       seen.add(src);
       out.push({ src, w: Math.round(w), h: Math.round(h2), alt: (alt || '').slice(0, 160) });
     };
-    for (const img of document.images) add(img.currentSrc || img.src, img.naturalWidth, img.naturalHeight, img.alt);
+    for (const img of document.images) add(bestImgSrc(img), img.naturalWidth, img.naturalHeight, img.alt);
     for (const v of document.querySelectorAll('video[poster]')) add(v.poster, v.clientWidth, v.clientHeight, v.title);
     for (const n of document.querySelectorAll('[style*="background"]')) {
       const m = /url\(["']?([^"')]+)["']?\)/.exec(n.style.backgroundImage || '');
@@ -706,9 +744,14 @@
     render(start);
   }
   function escBatch(e) {
-    if (e.key === 'Escape' && panel && !menu) {
+    if (!panel || menu) return;
+    if (e.key === 'Escape') {
       e.preventDefault();
       closeBatch();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      const allBtn = panel.querySelector('.all');
+      if (allBtn) allBtn.click();
     }
   }
   function closeBatch() {

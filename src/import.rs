@@ -95,6 +95,7 @@ pub fn import_eagle(store: &Store, root: &Path, mut progress: impl FnMut(usize, 
         }
     }
     progress(total, total);
+    store.changed();
     Ok(report)
 }
 
@@ -134,7 +135,7 @@ fn import_eagle_item(store: &Store, dir: &Path, folders: &HashMap<String, String
         }
         id
     } else {
-        store.add_file(&file, &opts).ok()?
+        store.add_file_batched(&file, &opts).ok()?
     };
     let reused = store.lock().dup_hits > before;
     let (w, h) = (m["width"].as_f64().unwrap_or(0.0) as f32, m["height"].as_f64().unwrap_or(0.0) as f32);
@@ -249,7 +250,7 @@ pub fn import_folder_tree(store: &Store, root: &Path, base: &AddOpts, mut progre
         let mut opts = base.clone();
         opts.folders = vec![folder];
         let before = store.lock().dup_hits;
-        match store.add_file(&file, &opts) {
+        match store.add_file_batched(&file, &opts) {
             Ok(id) => {
                 if store.lock().dup_hits > before {
                     report.reused += 1;
@@ -262,5 +263,6 @@ pub fn import_folder_tree(store: &Store, root: &Path, base: &AddOpts, mut progre
         }
     }
     progress(total, total);
+    store.changed();
     report
 }
