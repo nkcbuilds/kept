@@ -1,6 +1,8 @@
 // Kept extension service worker. It talks to the Kept desktop app's local API on
 // 127.0.0.1 (ports 47821-47825) and does the work the page itself cannot: fetching
 // media with the page's cookies, taking screenshots and stitching full-page captures.
+importScripts('quality.js');
+const { betterImageUrls, betterVideoUrls } = globalThis.KEPT_QUALITY;
 const PORTS = [47821, 47822, 47823, 47824, 47825];
 let apiBase = null;
 
@@ -61,12 +63,49 @@ function blobToDataUrl(blob) {
   });
 }
 
-async function fetchAsData(url, referrer) {
+async function fetchAsData(url, referrer, { imageOnly = false } = {}) {
   const r = await fetch(url, { referrer: referrer || undefined, credentials: 'include' });
   if (!r.ok) throw new Error('fetch ' + r.status);
   const blob = await r.blob();
   if (blob.size > 200 * 1024 * 1024) throw new Error('too large');
+  // A guessed URL must really be a picture: some CDNs answer a bad one with an HTML page.
+  if (imageOnly && !/^image\//i.test(blob.type)) throw new Error('not an image');
   return { data: await blobToDataUrl(blob), mime: blob.type };
+}
+
+// The best version of an image: the full-size one where the site's CDN has it (quality.js),
+// else what the page showed.
+async function bestImage(srcUrl, pageUrl) {
+  const tries = betterImageUrls(srcUrl);
+  for (const [i, url] of tries.entries()) {
+    try {
+      const got = await fetchAsData(url, pageUrl, { imageOnly: i < tries.length - 1 });
+      return { ...got, url };
+    } catch {}
+  }
+  return null;
+}
+
+// A video file that exists, checked without downloading it.
+async function exists(url, referrer) {
+  const ok = (r) => r.ok && /^(video\/|application\/octet-stream|binary\/)/i.test(r.headers.get('content-type') || 'video/');
+  try {
+    const r = await fetch(url, { method: 'HEAD', referrer: referrer || undefined, credentials: 'include' });
+    if (r.status !== 405 && r.status !== 403) return ok(r);
+  } catch {}
+  try {
+    const r = await fetch(url, { headers: { Range: 'bytes=0-0' }, referrer: referrer || undefined, credentials: 'include' });
+    r.body && r.body.cancel();
+    return ok(r) || r.status === 206;
+  } catch {
+    return false;
+  }
+}
+
+// The full video when the page only had its preview loop or a small rendition.
+async function bestVideo(srcUrl, pageUrl) {
+  for (const url of betterVideoUrls(srcUrl)) if (await exists(url, pageUrl)) return url;
+  return srcUrl;
 }
 
 function filenameFrom(url) {
@@ -179,12 +218,9 @@ async function saveImage({ srcUrl, pageUrl, title, tabId, extra = {} }) {
     body.mime = srcUrl.slice(5, srcUrl.indexOf(';'));
     delete body.srcUrl;
   } else {
-    try {
-      const { data, mime } = await fetchAsData(srcUrl, pageUrl);
-      body = { ...body, data, mime, filename: filenameFrom(srcUrl) };
-    } catch {
-      // Let the app download it (it sends a Referer, which many CDNs require).
-    }
+    const best = await bestImage(srcUrl, pageUrl);
+    if (best) body = { ...body, srcUrl: best.url, data: best.data, mime: best.mime, filename: filenameFrom(best.url) };
+    // Otherwise the app downloads it (it sends a Referer, which many CDNs require).
   }
   const r = await save(body);
   if (tabId != null) {
@@ -199,6 +235,7 @@ async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, frame, thum
   extra = await withFolder(extra);
   if (srcUrl && /^https?:/.test(srcUrl)) {
     await toast(tabId, 'Downloading video…', true, { sub: title || '', busy: true });
+    srcUrl = await bestVideo(srcUrl, pageUrl);
     const r = await save({ kind: 'video', srcUrl, pageUrl, title, ...extra });
     const t = thumb && /^https?:|^data:/.test(thumb) && thumb.length < 200000 ? thumb : '';
     await toast(tabId, r.reused ? `Already in ${await whereTo(extra)}` : `Saved to ${await whereTo(extra)}`, true, { sub: `Video · ${itemName(r)}`, thumb: t });
@@ -408,7 +445,7 @@ async function batchSave(tab, items, extra = {}) {
     while (next < items.length) {
       const it = items[next++];
       try {
-        if (it.kind === 'video') await save({ kind: 'video', srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, ...extra });
+        if (it.kind === 'video') await save({ kind: 'video', srcUrl: await bestVideo(it.src, tab.url), pageUrl: tab.url, title: it.alt || tab.title, ...extra });
         else await saveImage({ srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, tabId: null, extra });
         ok++;
       } catch {

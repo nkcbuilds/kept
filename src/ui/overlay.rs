@@ -134,29 +134,57 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                             let (sw, sh) = (ww, wh - th::TITLEBAR_H);
                             q.geom.set([sw, sh, dw, dh, k]);
                             let z = q.zoom;
-                            let (zw, zh) = (dw * z, dh * z);
-                            let (x, y) = ((sw - zw) / 2.0 + q.pan[0], (sh - zh) / 2.0 + q.pan[1]);
-                            // Zoomed past the preview, the original file keeps it sharp. It's
+                            let zoomed = z > 1.001;
+                            // The original file keeps a zoomed picture sharp. It loads the first
+                            // time the zoom passes the preview's resolution and then stays for
+                            // this item, so zooming back and forth never decodes it again. It's
                             // drawn over the preview, which shows until it has decoded.
-                            let sharp = (z * k * iw.max(ih) > max_pt as f32 * 0.95)
+                            if z * k * iw.max(ih) > max_pt as f32 * 0.95 {
+                                q.sharp.set(true);
+                            }
+                            let sharp = q
+                                .sharp
+                                .get()
                                 .then(|| file.clone().filter(|_| crate::library::draws_natively(&it.ext)).or(preview.clone()))
                                 .flatten()
                                 .map(|p| s.image(&p, 8192))
                                 .flatten()
                                 .filter(|hi| hi.error().is_none());
-                            let pic = |img: &rune::Image| el().absolute(x, y).size(zw, zh).radius(if z > 1.0 { 0.0 } else { 4.0 }).clip_rounded(if z > 1.0 { 0.0 } else { 4.0 }).pixels_fit(img.pixels(), SurfaceFit::Stretch).inert();
-                            let zoomed = z > 1.001;
+                            if rune::is_headless() {
+                                // Snapshots don't repaint when a decode lands (the app's image waker
+                                // does that), so a scene waits for its pictures.
+                                let _ = img.wait();
+                                if let Some(hi) = &sharp {
+                                    let _ = hi.wait();
+                                }
+                            }
+                            let layer = |img: &rune::Image| el().absolute(0.0, 0.0).size(dw, dh).pixels_fit(img.pixels(), SurfaceFit::Stretch).inert();
+                            // The picture keeps its fitted layout; zoom and pan are a GPU scale and
+                            // shift that glide on a short spring (a drag follows the pointer exactly).
+                            let glide = rune::Spring::new(0.2, 0.0);
+                            let picture = el()
+                                .key(format!("ql-pic-{}", it.id))
+                                .absolute(((sw - dw) / 2.0).floor(), ((sh - dh) / 2.0).floor())
+                                .size(dw, dh)
+                                .clip_rounded(4.0 / z)
+                                .child(layer(&img))
+                                .children(sharp.map(|hi| layer(&hi)))
+                                .scale(z)
+                                .scale_motion(glide)
+                                .offset(q.pan[0], q.pan[1])
+                                .offset_motion(glide)
+                                .inert();
                             el()
                                 .key(format!("ql-zoom-{}", it.id))
                                 .size(sw, sh)
                                 .clip_rounded(0.0)
                                 .cursor(if zoomed { Cursor::Grab } else { Cursor::ZoomIn })
-                                .child(pic(&img))
-                                .children(sharp.map(|hi| pic(&hi)))
-                                .on_wheel(|s: &mut State, w, _| {
+                                .child(picture)
+                                .on_wheel(|s: &mut State, w, tx: &mut Tx| {
                                     let Some(q) = s.quick.as_mut() else { return false };
                                     let f = (1.0 + w.dy * 0.0035).clamp(0.5, 2.0);
                                     q.zoom_at(q.zoom * f, w.x, w.y);
+                                    tx.animated();
                                     true
                                 })
                                 .on_drag(move |s: &mut State, d: &mut rune::Drag, _| {
@@ -425,7 +453,6 @@ fn zoom_bar(q: &super::QuickLook, ww: f32) -> El {
             .center()
             .role("button")
             .label(tip.to_string())
-            .help(tip.to_string())
             .cursor(Cursor::Pointer)
             .hover_fill(Color::srgba(0xffffff1f))
             .press_scale(0.92)
@@ -457,8 +484,7 @@ fn zoom_bar(q: &super::QuickLook, ww: f32) -> El {
                 .radius(8.0)
                 .center()
                 .role("button")
-                .label("Actual size")
-                .help(if zoomed { "Show the whole picture (Ctrl+0)" } else { "Actual pixels (Ctrl+1)" })
+                .label(if zoomed { "Show the whole picture" } else { "Actual pixels" })
                 .cursor(Cursor::Pointer)
                 .hover_fill(Color::srgba(0xffffff1f))
                 .child(text(format!("{pct}%")).font(th::SMALL_M.features("'tnum' 1")).color(th::white()))
@@ -482,7 +508,6 @@ fn zoom_bar(q: &super::QuickLook, ww: f32) -> El {
                 .center()
                 .role("button")
                 .label("Fit")
-                .help("Show the whole picture (Ctrl+0)")
                 .cursor(Cursor::Pointer)
                 .hover_fill(Color::srgba(0xffffff1f))
                 .child(text("Fit").font(th::SMALL_M).color(if zoomed { th::white() } else { th::muted() }))

@@ -142,11 +142,13 @@ pub struct QuickLook {
     /// The stage and fitted picture from the last frame, for keyboard zoom: stage w, h, fitted
     /// w, h, and the fitted scale (fitted / actual pixels).
     pub geom: std::cell::Cell<[f32; 5]>,
+    /// The original file has been asked for (zoomed past the preview once): keep it.
+    pub sharp: std::cell::Cell<bool>,
 }
 
 impl QuickLook {
     pub fn new(id: String, player: Option<Player>) -> QuickLook {
-        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]) }
+        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]), sharp: std::cell::Cell::new(false) }
     }
 
     /// The most a picture zooms: 8× its actual pixels, and never less than 4× the fitted size.
