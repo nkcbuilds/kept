@@ -111,3 +111,7 @@ Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smo
 ## For developers
 
 Kept is written in Rust on [Rune](https://github.com/anomalyco/rune). Building it, the MCP tools, plugins, the HTTP API and the command line are in [docs/developers.md](docs/developers.md).
+
+## License
+
+Kept is open source under the [MIT license](LICENSE). The video downloader it fetches on first use, [yt-dlp](https://github.com/yt-dlp/yt-dlp), and [ffmpeg](https://ffmpeg.org) are separate programs under their own licenses.

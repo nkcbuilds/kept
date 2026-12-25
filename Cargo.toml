@@ -3,6 +3,7 @@ name = "kept"
 version = "0.3.8"
 edition = "2024"
 description = "Kept: a native visual-inspiration library for Windows, built on Rune."
+license = "MIT"
 publish = false
 
 [[bin]]
