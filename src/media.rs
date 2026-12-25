@@ -693,8 +693,39 @@ fn svg_size(svg: &str) -> Option<(u32, u32)> {
     (v.len() == 4).then(|| (v[2].max(1.0) as u32, v[3].max(1.0) as u32))
 }
 
-/// Read the text in pictures that haven't been read yet, one at a time on a thread of its own
-/// (so imports never wait for it), newest first. Stops when the library changes.
+/// A video's filmstrip: `STRIP_FRAMES` evenly spaced frames, 320 px wide each, side by side, for
+/// scrubbing by hovering its tile. Each frame is one fast seek with ffmpeg.
+pub fn make_strip(src: &Path, duration: f64, thumbs: &Path, id: &str) -> Option<String> {
+    let ff = ffmpeg()?;
+    if duration <= 0.0 {
+        return None;
+    }
+    let n = crate::model::STRIP_FRAMES;
+    let mut frames: Vec<image::RgbImage> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let t = duration * (i as f64 + 0.5) / n as f64;
+        let mut c = Command::new(&ff);
+        c.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"]).arg(src).args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "png", "-"]);
+        hide_window(&mut c);
+        let out = c.output().ok()?;
+        let img = image::load_from_memory(&out.stdout).ok()?.to_rgb8();
+        frames.push(img);
+    }
+    let (fw, fh) = frames[0].dimensions();
+    let mut strip = image::RgbImage::new(fw * n, fh);
+    for (i, f) in frames.iter().enumerate() {
+        let f = if f.dimensions() == (fw, fh) { f.clone() } else { image::imageops::resize(f, fw, fh, image::imageops::FilterType::Triangle) };
+        image::imageops::replace(&mut strip, &f, (i as u32 * fw) as i64, 0);
+    }
+    let name = format!("{id}.strip.jpg");
+    let file = std::fs::File::create(thumbs.join(&name)).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 82).encode_image(&strip).ok()?;
+    Some(format!("thumbs/{name}"))
+}
+
+/// Read the text in pictures that haven't been read yet, and make filmstrips for videos that
+/// have none, one at a time on a thread of its own (so imports never wait), newest first.
+/// Stops when the library changes.
 #[cfg(windows)]
 fn start_ocr(store: &Store, epoch: u64) {
     let store = store.clone();
@@ -702,12 +733,34 @@ fn start_ocr(store: &Store, epoch: u64) {
         .name("kept-ocr".into())
         .spawn(move || {
             crate::winmedia::com();
-            if !crate::winocr::available() {
-                return; // no OCR language in this Windows profile
-            }
+            let ocr = crate::winocr::available(); // false: no OCR language in this Windows profile
             loop {
                 if store.generation() != epoch {
                     return;
+                }
+                // Videos without a filmstrip first: they're few, and scrubbing shows at once.
+                let video: Option<(String, PathBuf, f64, PathBuf)> = {
+                    let lib = store.lock();
+                    lib.data
+                        .items
+                        .iter()
+                        .filter(|it| it.kind == Kind::Video && it.strip.is_none() && it.deleted.is_none() && it.duration > 0.0 && it.thumb.is_some())
+                        .max_by_key(|it| it.added)
+                        .and_then(|it| Some((it.id.clone(), lib.file_path(it)?, it.duration, lib.root.join("thumbs"))))
+                };
+                if let Some((id, src, dur, thumbs)) = video {
+                    // An empty strip marks a video ffmpeg couldn't read, so it isn't tried again.
+                    let strip = make_strip(&src, dur, &thumbs, &id).unwrap_or_default();
+                    store.edit(|lib| {
+                        if let Some(it) = lib.get_mut(&id) {
+                            it.strip = Some(strip);
+                        }
+                    });
+                    continue;
+                }
+                if !ocr {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
                 }
                 // The next few pictures that are ready (previewed) and not read yet.
                 let batch: Vec<(String, PathBuf)> = {

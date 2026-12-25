@@ -1356,13 +1356,16 @@ pub fn install_update(s: &mut State) {
 }
 
 pub fn add_comment(s: &mut State, tx: &mut Tx) {
+    let Some(id) = s.quick.as_ref().map(|q| q.id.clone()) else { return };
+    // On a video, the comment is about the moment it's at.
+    let is_video = s.store.lock().get(&id).is_some_and(|it| it.kind == crate::model::Kind::Video);
     let Some(q) = s.quick.as_mut() else { return };
     let body = q.note.text.trim().to_string();
     if body.is_empty() {
         return;
     }
-    let id = q.id.clone();
     let area = q.draft.take().unwrap_or([0.0; 4]);
+    let time = q.player.as_ref().filter(|_| is_video).map(|p| p.time());
     q.note.clear();
     let a = crate::model::Annotation {
         id: crate::library::new_id(),
@@ -1372,6 +1375,7 @@ pub fn add_comment(s: &mut State, tx: &mut Tx) {
         h: area[3],
         text: body,
         added: crate::library::now_ms(),
+        time,
     };
     s.store.edit(|lib| {
         if let Some(it) = lib.get_mut(&id) {

@@ -154,7 +154,14 @@ pub struct Item {
     /// read, empty when there's none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr: Option<String>,
+    /// For a video: a filmstrip of `STRIP_FRAMES` evenly spaced frames side by side
+    /// (`thumbs/<id>.strip.jpg`), for scrubbing by hovering the tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip: Option<String>,
 }
+
+/// How many frames a video's filmstrip holds.
+pub const STRIP_FRAMES: u32 = 12;
 
 /// A comment on an area of an item's picture. The rectangle is in fractions of the picture's
 /// width and height, so it survives any display size; `w` and `h` of 0 mark a point.
@@ -172,6 +179,9 @@ pub struct Annotation {
     pub h: f32,
     pub text: String,
     pub added: i64,
+    /// For a video: the moment the comment is about, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<f64>,
 }
 
 impl Item {

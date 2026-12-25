@@ -157,6 +157,7 @@ fn import_eagle_item(store: &Store, dir: &Path, folders: &HashMap<String, String
                 h: f("height", h),
                 text,
                 added: c["lastModified"].as_i64().unwrap_or_else(now_ms),
+                time: None,
             })
         })
         .collect();

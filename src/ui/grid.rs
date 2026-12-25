@@ -30,6 +30,8 @@ pub struct Cell {
     pub image: Option<PathBuf>,
     /// The 2048 px preview, for tiles bigger than the thumbnail.
     pub preview: Option<PathBuf>,
+    /// A video's filmstrip, for scrubbing by hovering.
+    pub strip: Option<PathBuf>,
     pub file: Option<PathBuf>,
     pub ext: String,
     pub duration: f64,
@@ -118,6 +120,7 @@ fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
         name: it.name.clone(),
         image,
         preview: it.preview.as_deref().map(|p| lib.abs(p)),
+        strip: it.strip.as_deref().filter(|p| !p.is_empty()).map(|p| lib.abs(p)),
         file: lib.file_path(it),
         ext: it.ext.clone(),
         duration: it.duration,
@@ -332,6 +335,9 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>, indices: &Rc<
             .focusable(true)
             .child(rows)
             .scroll(ScrollSpec::default())
+            // A click on a tile focuses this scroll view, which would take Space (as a scroll
+            // key, or as pressing it) before Kept's shortcuts: give them the key first.
+            .on_key(|s: &mut State, k: &rune::KeyEvent, tx: &mut Tx| actions::on_key(s, k, tx))
             .on_press(|s: &mut State| {
                 s.selection.clear();
                 s.selection_changed();
@@ -611,6 +617,42 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
                     .items_center()
                     .child(icon(g, 24.0).color(th::faint()))
                     .child(text(if c.ext.is_empty() { k.label().to_string() } else { c.ext.to_uppercase() }).font(th::TINY).color(th::faint())),
+            );
+        }
+    }
+    // Scrubbing: where the pointer is across a video's tile picks a frame from its filmstrip.
+    if c.kind == Kind::Video
+        && let Some(strip) = &c.strip
+    {
+        let n = crate::model::STRIP_FRAMES;
+        let (id, id2) = (c.id.clone(), c.id.clone());
+        body = body
+            .on_pointer_move_local(move |s: &mut State, p, _| {
+                let f = (p.x / p.w.max(1.0)).clamp(0.0, 0.999);
+                let frame = (f * n as f32) as u32;
+                if s.scrub.as_ref().map(|(i, fr, _)| (i.as_str(), *fr)) != Some((id.as_str(), frame)) {
+                    s.scrub = Some((id.clone(), frame, f));
+                }
+            })
+            .on_hover_change(move |s: &mut State, inside, _| {
+                if !inside && s.scrub.as_ref().is_some_and(|(i, ..)| *i == id2) {
+                    s.scrub = None;
+                }
+            });
+        if let Some((_, frame, f)) = s.scrub.as_ref().filter(|(i, ..)| *i == c.id)
+            && let Some(img) = s.image(strip, 4096)
+        {
+            let w = c.w;
+            // Each frame covers the tile, as the thumbnail does.
+            let fa = if c.dims.0 > 0 && c.dims.1 > 0 { c.dims.0 as f32 / c.dims.1 as f32 } else { 16.0 / 9.0 };
+            let (fw, fh) = if w / h.max(1.0) > fa { (w, w / fa) } else { (h * fa, h) };
+            body = body.child(
+                el().absolute(0.0, 0.0)
+                    .size(w, h)
+                    .inert()
+                    .fill(th::tile_bg())
+                    .child(el().absolute(((w - fw) / 2.0 - *frame as f32 * fw).floor(), ((h - fh) / 2.0).floor()).size(fw * n as f32, fh).pixels_fit(img.pixels(), SurfaceFit::Stretch))
+                    .child(el().absolute(0.0, h - 3.0).size((w * f).max(3.0), 3.0).fill(th::accent())),
             );
         }
     }

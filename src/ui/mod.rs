@@ -274,6 +274,9 @@ pub struct State {
     pub menu: Option<rune::PopupMenuRequest>,
     pub hex: TextEdit,
     pub quick: Option<QuickLook>,
+    /// The video tile being scrubbed by hovering: its id, the filmstrip frame and the position
+    /// across it (0 to 1).
+    pub scrub: Option<(String, u32, f32)>,
     pub toasts: Vec<Toast>,
     pub toast_seq: u64,
     pub drop_hover: bool,
@@ -340,6 +343,7 @@ impl State {
             popover: None,
             menu: None,
             hex: TextEdit::default(),
+            scrub: None,
             quick: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -912,8 +916,8 @@ pub fn run() {
                     s.store.edit(|lib| {
                         if let Some(it) = lib.get_mut(&id) {
                             it.annotations = vec![
-                                crate::model::Annotation { id: "a1".into(), x: 0.08, y: 0.1, w: 0.3, h: 0.25, text: "Love this type pairing".into(), added: 0 },
-                                crate::model::Annotation { id: "a2".into(), x: 0.6, y: 0.55, w: 0.0, h: 0.0, text: "Button colour for the launch page".into(), added: 0 },
+                                crate::model::Annotation { id: "a1".into(), x: 0.08, y: 0.1, w: 0.3, h: 0.25, text: "Love this type pairing".into(), added: 0, time: None },
+                                crate::model::Annotation { id: "a2".into(), x: 0.6, y: 0.55, w: 0.0, h: 0.0, text: "Button colour for the launch page".into(), added: 0, time: None },
                             ];
                         }
                     });

@@ -420,7 +420,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                                 .child(icon(if liked { &ic::HEART_FILLED } else { &ic::HEART }, 15.0).color(if liked { th::like() } else { th::muted() }))
                                 .on_press(move |s: &mut State| actions::set_liked(s, std::slice::from_ref(&lid), !liked))
                         })
-                        .children((it.kind == Kind::Image).then(|| {
+                        .children(matches!(it.kind, Kind::Image | Kind::Video).then(|| {
                             let n = it.annotations.len();
                             icon_btn("ql-comments", &ic::COMMENT, &if n > 0 { format!("Comments ({n}) · C") } else { "Comments (C)".to_string() }, q.comments, |s: &mut State, _| {
                                 if let Some(q) = s.quick.as_mut() {
@@ -439,7 +439,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .grow(1.0)
                         .min_h(0.0)
                         .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(if zooms { 0.0 } else { 24.0 }).px(if zooms { 0.0 } else { 80.0 }).center().child(stage))
-                        .children((q.comments && it.kind == Kind::Image).then(|| comments_panel(q, &it))),
+                        .children((q.comments && matches!(it.kind, Kind::Image | Kind::Video)).then(|| comments_panel(q, &it))),
                 ),
         )
         .child(nav("ql-prev", &ic::CHEVRON_LEFT, -1, Some(18.0)))
@@ -578,12 +578,45 @@ fn comment_layer(mut e: El, q: &super::QuickLook, it: &crate::model::Item, dw: f
 }
 
 fn comments_panel(q: &super::QuickLook, it: &crate::model::Item) -> El {
+    let video = it.kind == Kind::Video;
     let mut list = col().key("ql-comment-list").w_full().gap(8.0);
     if it.annotations.is_empty() {
-        list = list.child(text("Click the picture to pin a comment to a spot, or drag to mark an area.").font(th::SMALL.lh(18.0)).color(th::muted()).wrap());
+        let tip = if video { "Pause where you want and write a comment: it's pinned to that moment. Click it later to jump back." } else { "Click the picture to pin a comment to a spot, or drag to mark an area." };
+        list = list.child(text(tip).font(th::SMALL.lh(18.0)).color(th::muted()).wrap());
     }
-    for (i, a) in it.annotations.iter().enumerate() {
+    // A video's comments in the order of the moments they're about.
+    let mut order: Vec<usize> = (0..it.annotations.len()).collect();
+    if video {
+        order.sort_by(|&a, &b| it.annotations[a].time.unwrap_or(0.0).total_cmp(&it.annotations[b].time.unwrap_or(0.0)));
+    }
+    for (i, a) in order.into_iter().map(|k| (k, &it.annotations[k])) {
         let aid = a.id.clone();
+        // A video comment's marker is its time, and pressing it jumps the video there.
+        let marker = match a.time {
+            Some(t) => {
+                let player = q.player.clone();
+                el().h(22.0)
+                    .px(7.0)
+                    .radius(11.0)
+                    .center()
+                    .fill(th::accent())
+                    .cursor(Cursor::Pointer)
+                    .help("Go to this moment".to_string())
+                    .child(text(clock(t)).font(rune::TextStyle::new(11.0, 700.0).features("'tnum' 1")).color(Color::srgb(0x161616)))
+                    .on_press(move |_: &mut State| {
+                        if let Some(p) = &player {
+                            p.seek(t);
+                            p.pause();
+                        }
+                    })
+            }
+            None => el()
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .fill(th::accent())
+                .child(text((i + 1).to_string()).font(rune::TextStyle::new(11.0, 700.0)).color(Color::srgb(0x161616))),
+        };
         list = list.child(
             row()
                 .key(format!("ql-c-{}", a.id))
@@ -593,20 +626,20 @@ fn comments_panel(q: &super::QuickLook, it: &crate::model::Item) -> El {
                 .radius(10.0)
                 .fill(Color::srgba(0xffffff0d))
                 .items_start()
-                .child(
-                    el().size(22.0, 22.0)
-                        .radius(11.0)
-                        .center()
-                        .fill(th::accent())
-                        .child(text((i + 1).to_string()).font(rune::TextStyle::new(11.0, 700.0)).color(Color::srgb(0x161616))),
-                )
+                .child(marker)
                 .child(text(a.text.clone()).font(th::BODY.lh(19.0)).color(th::white()).wrap().grow(1.0).shrink().selectable(true))
                 .child(super::widgets::mini_btn(&format!("ql-c-del-{}", a.id), &ic::CLOSE, "Delete comment", move |s: &mut State, _| {
                     actions::delete_comment(s, &aid);
                 })),
         );
     }
-    let hint = if q.draft.is_some() { "Write a comment for the marked spot" } else { "Write a comment" };
+    let hint = if video {
+        format!("Comment at {}", clock(q.player.as_ref().map(|p| p.time()).unwrap_or(0.0)))
+    } else if q.draft.is_some() {
+        "Write a comment for the marked spot".into()
+    } else {
+        "Write a comment".into()
+    };
     col()
         .key("ql-comments-panel")
         .w(COMMENTS_W)
@@ -618,13 +651,13 @@ fn comments_panel(q: &super::QuickLook, it: &crate::model::Item) -> El {
         .child(text("Comments").font(th::TITLE).color(th::white()))
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
         .child(
-            field("ql-comment-field", &q.note, hint, |s: &mut State| match s.quick.as_mut() {
+            field("ql-comment-field", &q.note, &hint, |s: &mut State| match s.quick.as_mut() {
                 Some(q) => &mut q.note,
                 None => unreachable_edit(),
             })
             .on_submit(|s: &mut State, tx: &mut Tx| actions::add_comment(s, tx)),
         )
-        .child(text("Enter adds it · Esc clears the mark").font(th::TINY).color(th::faint()))
+        .child(text(if video { "Enter adds it at the moment the video is at · click a time to go back to it" } else { "Enter adds it · Esc clears the mark" }).font(th::TINY).color(th::faint()).wrap())
 }
 
 fn clock(d: f64) -> String {

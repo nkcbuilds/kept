@@ -496,7 +496,7 @@ fn route(req: &Req, store: &Store) -> R {
                 return Err(bad("text is required"));
             }
             let f = |k: &str| b[k].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-            let a = crate::model::Annotation { id: crate::library::new_id(), x: f("x"), y: f("y"), w: f("w"), h: f("h"), text, added: crate::library::now_ms() };
+            let a = crate::model::Annotation { id: crate::library::new_id(), x: f("x"), y: f("y"), w: f("w"), h: f("h"), text, added: crate::library::now_ms(), time: b["time"].as_f64().filter(|t| *t >= 0.0) };
             let ok = store.edit(|lib| match lib.get_mut(id) {
                 Some(it) => {
                     it.annotations.push(a);
