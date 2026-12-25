@@ -1,7 +1,9 @@
 // Kept extension service worker. It talks to the Kept desktop app's local API on
 // 127.0.0.1 (ports 47821-47825) and does the work the page itself cannot: fetching
 // media with the page's cookies, taking screenshots and stitching full-page captures.
-importScripts('quality.js');
+// Chrome, Edge and Opera run this as a service worker, which loads quality.js itself; Firefox
+// runs it as a background page, and its manifest lists quality.js first.
+if (typeof importScripts === 'function' && !globalThis.KEPT_QUALITY) importScripts('quality.js');
 const { betterImageUrls, betterVideoUrls } = globalThis.KEPT_QUALITY;
 const PORTS = [47821, 47822, 47823, 47824, 47825];
 let apiBase = null;

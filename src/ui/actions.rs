@@ -597,7 +597,8 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
         .separator()
         .submenu("Rate", rate)
         .submenu("Add to collection", folders_menu(s))
-        .item(PopupItem::new("tag", "Add tags…"));
+        .item(PopupItem::new("tag", "Add tags…"))
+        .item(PopupItem::new("ai", if n > 1 { format!("Describe and tag {n} items with AI") } else { "Describe and tag with AI".to_string() }));
     if n > 1 {
         menu = menu.item(PopupItem::new("rename", format!("Rename {n} items…")));
     }
@@ -643,6 +644,10 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
                 }
             }
             "open" => open_selected(s, tx),
+            "ai" => {
+                let ids = s.selection.clone();
+                ai_describe(s, ids, tx);
+            }
             "reveal" => reveal_selected(s, tx),
             "copy" => copy_selected(s, tx),
             "copypath" => {
@@ -1408,4 +1413,171 @@ mod tests {
         // A fixed name for many items still gets numbered.
         assert_eq!(rename_pattern("Ref", "x", 2, 5), "Ref 2");
     }
+}
+
+// AI: describing and tagging -----------------------------------------------------------------
+
+use crate::ai::Provider;
+
+/// The provider Settings › AI shows: the chosen one, else the first.
+pub fn ai_shown(s: &State) -> Provider {
+    Provider::from_id(&s.settings.ai.provider).unwrap_or(Provider::ClaudeCode)
+}
+
+/// Fill the AI fields from the settings, for the provider shown.
+pub fn ai_load_fields(s: &mut State) {
+    let p = ai_shown(s);
+    s.ai.model = TextEdit::new(s.settings.ai.model(p));
+    s.ai.url = TextEdit::new(s.settings.ai.local_url.clone());
+    s.ai.key = TextEdit::default();
+}
+
+/// Keep what's in the model and server fields.
+pub fn ai_commit(s: &mut State) {
+    let p = ai_shown(s);
+    let model = s.ai.model.text.trim().to_string();
+    let url = s.ai.url.text.trim().to_string();
+    let a = &mut s.settings.ai;
+    let changed = a.model(p) != model || a.local_url != url;
+    if model.is_empty() {
+        a.models.remove(p.id());
+    } else {
+        a.models.insert(p.id().to_string(), model);
+    }
+    a.local_url = url;
+    if changed {
+        s.save_settings();
+    }
+}
+
+pub fn ai_pick(s: &mut State, p: Provider) {
+    ai_commit(s);
+    if s.settings.ai.provider != p.id() {
+        s.settings.ai.provider = p.id().to_string();
+        s.save_settings();
+        s.ai.trial = super::Trial::None;
+        ai_load_fields(s);
+    }
+}
+
+/// Ask every provider whether it's ready, off the UI thread.
+pub fn ai_check(s: &mut State) {
+    if s.ai.checking {
+        return;
+    }
+    let Some(h) = s.handle.clone() else { return };
+    s.ai.checking = true;
+    let local = s.settings.ai.local_url.clone();
+    std::thread::spawn(move || {
+        // In parallel: the CLIs take a moment each to answer.
+        let checks: Vec<_> = crate::ai::PROVIDERS
+            .into_iter()
+            .map(|p| {
+                let local = local.clone();
+                std::thread::spawn(move || (p.id().to_string(), crate::ai::status(p, &local)))
+            })
+            .collect();
+        let results: Vec<_> = checks.into_iter().filter_map(|t| t.join().ok()).collect();
+        h.update(move |s: &mut State, _| {
+            s.ai.checking = false;
+            s.ai.status = results.into_iter().collect();
+        });
+    });
+}
+
+pub fn ai_save_key(s: &mut State, tx: &mut Tx) {
+    let p = ai_shown(s);
+    let key = s.ai.key.text.trim().to_string();
+    if key.is_empty() {
+        return;
+    }
+    match crate::secret::set(&crate::ai::key_name(p), &key) {
+        Ok(()) => {
+            s.ai.key = TextEdit::default();
+            s.toast(format!("Saved your {} key in Windows Credential Manager", p.name()), tx);
+            ai_check(s);
+        }
+        Err(e) => s.toast(format!("Couldn't save the key: {e}"), tx),
+    }
+}
+
+pub fn ai_remove_key(s: &mut State, tx: &mut Tx) {
+    let p = ai_shown(s);
+    crate::secret::remove(&crate::ai::key_name(p));
+    s.toast(format!("Removed your {} key", p.name()), tx);
+    ai_check(s);
+}
+
+/// The models the shown provider offers, in a menu under the Choose button.
+pub fn ai_models_menu(s: &mut State) {
+    ai_commit(s);
+    let Some(h) = s.handle.clone() else { return };
+    let p = ai_shown(s);
+    let local = s.settings.ai.local_url.clone();
+    s.ai.listing = true;
+    std::thread::spawn(move || {
+        let r = crate::ai::list_models(p, &local);
+        h.update(move |s: &mut State, tx| {
+            s.ai.listing = false;
+            let models = match r {
+                Ok(m) if !m.is_empty() => m,
+                Ok(_) => return s.toast(format!("{} doesn't list its models; type one in", p.name()), tx),
+                Err(e) => return s.toast(format!("Couldn't list models: {e}"), tx),
+            };
+            let current = s.ai.model.text.trim().to_string();
+            let mut menu = PopupMenu::new().item(PopupItem::new("", format!("Default{}", if p.default_model().is_empty() { String::new() } else { format!(" ({})", p.default_model()) })).checked(current.is_empty()));
+            for m in models.iter().take(60) {
+                menu = menu.item(PopupItem::new(m.clone(), m.clone()).checked(*m == current));
+            }
+            tx.popup_menu(menu, PopupAnchor::from("ai-model-choose"), move |s: &mut State, pick, _| {
+                if let Some(m) = pick {
+                    s.ai.model = TextEdit::new(m);
+                    ai_commit(s);
+                }
+            });
+        });
+    });
+}
+
+/// Try the shown provider on the selected item (or the newest picture) without changing it.
+pub fn ai_try(s: &mut State, tx: &mut Tx) {
+    ai_commit(s);
+    let Some(cfg) = crate::ai::Config::from_settings(&s.settings.ai) else { return };
+    let id = s.selection.first().cloned().or_else(|| {
+        let lib = s.store.lock();
+        lib.data.items.iter().filter(|it| it.is_live() && it.thumb.is_some() && it.kind != Kind::Note).max_by_key(|it| it.added).map(|it| it.id.clone())
+    });
+    let Some(id) = id else { return s.toast("Save a picture first, then try again", tx) };
+    let name = s.store.lock().get(&id).map(|it| it.name.clone()).unwrap_or_default();
+    let Some(h) = s.handle.clone() else { return };
+    let store = s.store.clone();
+    s.ai.trial = super::Trial::Running(name.clone());
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let r = crate::ai::input_for(&store, &id).ok_or_else(|| "That item has nothing to look at".to_string()).and_then(|input| crate::ai::suggest(&cfg, &input).map_err(|e| e.to_string()));
+        let secs = start.elapsed().as_secs_f32();
+        h.update(move |s: &mut State, _| {
+            s.ai.trial = match r {
+                Ok(sug) => super::Trial::Done { name, s: sug, secs },
+                Err(e) => super::Trial::Failed(e),
+            };
+        });
+    });
+}
+
+/// Describe and tag the selected items (from the item menu or the inspector).
+pub fn ai_describe(s: &mut State, ids: Vec<String>, tx: &mut Tx) {
+    ai_commit(s);
+    if crate::ai::Config::from_settings(&s.settings.ai).is_none() {
+        s.modal = Some(Modal::Settings { tab: super::tab::AI });
+        ai_check(s);
+        return s.toast("Choose who describes your items first", tx);
+    }
+    crate::ai::enqueue(&s.store, ids);
+}
+
+/// Live items with no tags yet, for the batch button.
+pub fn ai_untagged(s: &State) -> Vec<String> {
+    let lib = s.store.lock();
+    lib.data.items.iter().filter(|it| it.is_live() && it.tags.is_empty() && it.ai_at == 0 && (it.thumb.is_some() || it.kind == Kind::Note)).map(|it| it.id.clone()).collect()
 }

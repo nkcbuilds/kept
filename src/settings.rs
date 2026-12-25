@@ -28,6 +28,38 @@ pub struct Settings {
     pub last_update_check: i64,
     /// A release the user put off with "Later": its card doesn't pop up again (the dot stays).
     pub skipped_update: String,
+    /// Describing and tagging with a model (Settings › AI).
+    pub ai: AiSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    /// The provider's id (`claude-code`, `codex`, `anthropic`, `openai`, `gemini`, `local`);
+    /// empty until the user picks one, and nothing is sent anywhere before that.
+    pub provider: String,
+    /// The model chosen for each provider; a missing or empty one means the provider's default.
+    pub models: std::collections::BTreeMap<String, String>,
+    /// Where a local model server answers (OpenAI-compatible), e.g. Ollama's.
+    pub local_url: String,
+    /// Describe and tag what's saved from now on, without being asked.
+    pub auto: bool,
+    /// When `auto` was turned on: only items added since then are tagged by themselves.
+    pub auto_since: i64,
+    /// Rename items whose names say nothing (IMG_2041.jpg, a page title shared by many).
+    pub rename: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        AiSettings { provider: String::new(), models: Default::default(), local_url: String::new(), auto: false, auto_since: 0, rename: true }
+    }
+}
+
+impl AiSettings {
+    pub fn model(&self, p: crate::ai::Provider) -> String {
+        self.models.get(p.id()).cloned().unwrap_or_default()
+    }
 }
 
 impl Default for Settings {
@@ -47,6 +79,7 @@ impl Default for Settings {
             check_updates: true,
             last_update_check: 0,
             skipped_update: String::new(),
+            ai: AiSettings::default(),
         }
     }
 }

@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const { ICON, tile } = globalThis.KEPT_UI;
+const { ICON, tile, setHTML } = globalThis.KEPT_UI;
 const send = (msg) => chrome.runtime.sendMessage(msg);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
@@ -11,14 +11,16 @@ let tags = [];
 let mode = 'page';
 let settings = {};
 
-for (const n of document.querySelectorAll('[data-icon]')) n.innerHTML = ICON[n.dataset.icon] || '';
-$('save-ic').innerHTML = ICON.save;
+for (const n of document.querySelectorAll('[data-icon]')) setHTML(n, ICON[n.dataset.icon] || '');
+setHTML($('save-ic'), ICON.save);
 
 // ---------- collection picker ----------
 function renderSelect() {
   const i = folders.findIndex((f) => f.id === folder);
-  $('collection').innerHTML =
-    (i < 0 ? `<span class="inbox-tile">${ICON.inbox}</span><span class="name">Inbox</span>` : `${tile(folders[i], i)}<span class="name">${esc(folders[i].name)}</span>`) + ICON.chevron;
+  setHTML(
+    $('collection'),
+    (i < 0 ? `<span class="inbox-tile">${ICON.inbox}</span><span class="name">Inbox</span>` : `${tile(folders[i], i)}<span class="name">${esc(folders[i].name)}</span>`) + ICON.chevron,
+  );
 }
 
 function openSheet(title, body) {
@@ -41,7 +43,7 @@ function pickCollection() {
   const row = (id, inner, depth = 0) => {
     const b = document.createElement('button');
     b.className = 'row' + (id === folder ? ' on' : '');
-    b.innerHTML = `${inner}${id === folder ? `<span class="tick">${ICON.check}</span>` : ''}`;
+    setHTML(b, `${inner}${id === folder ? `<span class="tick">${ICON.check}</span>` : ''}`);
     if (depth) b.style.paddingLeft = `${8 + Math.min(depth, 4) * 16}px`;
     b.onclick = () => {
       folder = id;
@@ -85,7 +87,7 @@ function renderTags() {
   for (const [i, t] of tags.entries()) {
     const chip = document.createElement('span');
     chip.className = 'tok';
-    chip.innerHTML = `<span>${esc(t)}</span><button type="button" title="Remove">${ICON.close}</button>`;
+    setHTML(chip, `<span>${esc(t)}</span><button type="button" title="Remove">${ICON.close}</button>`);
     chip.querySelector('button').onclick = (e) => {
       e.preventDefault();
       tags.splice(i, 1);
@@ -120,7 +122,7 @@ function openOptions() {
   const toggle = (key, title, sub, on, change) => {
     const l = document.createElement('label');
     l.className = 'toggle';
-    l.innerHTML = `<span class="tx"><span>${title}</span><small>${sub}</small></span><input type="checkbox"${on ? ' checked' : ''}><i></i>`;
+    setHTML(l, `<span class="tx"><span>${title}</span><small>${sub}</small></span><input type="checkbox"${on ? ' checked' : ''}><i></i>`);
     l.querySelector('input').onchange = (e) => change(e.target.checked);
     return l;
   };
@@ -130,7 +132,7 @@ function openOptions() {
   };
   const keys = document.createElement('div');
   keys.className = 'keys';
-  keys.innerHTML = [
+  setHTML(keys, [
     ['Open Kept', 'Alt ⇧ K'],
     ['Save page', 'Alt ⇧ S'],
     ['Pick an element', 'Alt ⇧ E'],
@@ -138,7 +140,7 @@ function openOptions() {
     ['Save what’s under the pointer', 'Alt + right-click'],
   ]
     .map(([a, b]) => `<span>${a}</span><kbd>${b}</kbd>`)
-    .join('');
+    .join(''));
   const group = (t) => {
     const g = document.createElement('div');
     g.className = 'group';
@@ -192,7 +194,7 @@ async function connect() {
     const where = first.folders && first.folders.length ? first.folders[0] : 'Inbox';
     const more = existing.length > 1 ? ` (+${existing.length - 1} more)` : '';
     const tagHint = first.tags && first.tags.length ? ` · ${first.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}` : '';
-    banner.innerHTML = `${ICON.check}<span>Already in Kept · ${esc(where)}${esc(more)}${esc(tagHint)}</span>`;
+    setHTML(banner, `${ICON.check}<span>Already in Kept · ${esc(where)}${esc(more)}${esc(tagHint)}</span>`);
     banner.hidden = false;
   } else {
     banner.hidden = true;
@@ -242,18 +244,18 @@ async function run(m) {
   }
   const btn = $('save');
   btn.classList.add('busy');
-  $('save-ic').innerHTML = spinner;
+  setHTML($('save-ic'), spinner);
   $('save-label').textContent = 'Saving…';
   const res = await send({ type: 'popup-run', mode: m, tabId: tab.id, extra: extra() });
   btn.classList.remove('busy');
   if (res && res.ok) {
     const f = folders.find((x) => x.id === folder);
     btn.classList.add('done');
-    $('save-ic').innerHTML = ICON.check;
+    setHTML($('save-ic'), ICON.check);
     $('save-label').textContent = `Saved to ${f ? f.name : 'Kept'}`;
     setTimeout(() => window.close(), 750);
   } else {
-    $('save-ic').innerHTML = ICON.save;
+    setHTML($('save-ic'), ICON.save);
     setMode(mode);
     setMsg((res && res.error) || 'Something went wrong');
     busy = false;
@@ -283,10 +285,10 @@ async function run(m) {
   if (fav) {
     $('fav-small').replaceChildren(favImg());
     $('fav-big').replaceChildren(favImg());
-    for (const i of document.querySelectorAll('#fav-small img, #fav-big img')) i.onerror = () => (i.parentNode.innerHTML = ICON.globe);
+    for (const i of document.querySelectorAll('#fav-small img, #fav-big img')) i.onerror = () => (setHTML(i.parentNode, ICON.globe));
   } else {
-    $('fav-small').innerHTML = ICON.globe;
-    $('fav-big').innerHTML = ICON.globe;
+    setHTML($('fav-small'), ICON.globe);
+    setHTML($('fav-big'), ICON.globe);
   }
   if (!web) {
     for (const b of document.querySelectorAll('#mode button:not([data-mode="bookmark"]), .secondary button')) b.disabled = true;

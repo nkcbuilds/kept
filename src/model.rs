@@ -63,6 +63,9 @@ fn is_zero_u64(v: &u64) -> bool {
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
 fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
@@ -158,6 +161,11 @@ pub struct Item {
     /// (`thumbs/<id>.strip.jpg`), for scrubbing by hovering the tile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip: Option<String>,
+    /// When a model last described and tagged it (ms since the epoch), and which one.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub ai_at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ai_by: String,
 }
 
 /// How many frames a video's filmstrip holds.

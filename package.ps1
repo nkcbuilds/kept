@@ -4,8 +4,8 @@
 # Also makes dist\Kept-Setup.exe, the one-file installer people download: kept.exe carries the
 # extension and plugins inside it and installs itself when it's named Kept-Setup.exe.
 # Pass -Zip to also make dist\Kept-<version>-windows-x64.zip (the file Kept's updater looks for
-# on a GitHub release) and dist\Kept-extension-<version>.zip (for the Chrome Web Store and Edge
-# Add-ons).
+# on a GitHub release), dist\Kept-extension-<version>.zip (for Edge Add-ons and Opera add-ons)
+# and dist\Kept-extension-<version>-firefox.zip (for Firefox Add-ons).
 param([switch]$Zip)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -40,8 +40,8 @@ if ($Zip) {
     if (Test-Path $zipPath) { Remove-Item $zipPath }
     Compress-Archive -Path $out -DestinationPath $zipPath
     Write-Host "Zipped to $zipPath"
-    $extZip = Join-Path $PSScriptRoot "dist\Kept-extension-$version.zip"
-    if (Test-Path $extZip) { Remove-Item $extZip }
-    Compress-Archive -Path (Join-Path $PSScriptRoot 'extension\*') -DestinationPath $extZip
-    Write-Host "Extension for the browser stores: $extZip"
+    # kept.exe writes the store zips itself: Compress-Archive in Windows PowerShell puts
+    # backslashes in the paths, which Firefox Add-ons rejects.
+    & (Join-Path $out 'kept.exe') pack-extension (Join-Path $PSScriptRoot 'dist')
+    if ($LASTEXITCODE -ne 0) { throw 'packing the extension failed' }
 }

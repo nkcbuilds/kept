@@ -28,6 +28,7 @@ fn publish(store: &Store) {
 
 pub fn start(store: &Store) {
     let epoch = store.bump_generation();
+    crate::ai::watch(store);
     #[cfg(windows)]
     start_ocr(store, epoch);
     let (tx, rx) = mpsc::channel::<String>();

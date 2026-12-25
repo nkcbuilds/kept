@@ -1,15 +1,18 @@
-# Chrome Web Store listing
+# Store listing
 
-Everything the Chrome Web Store dashboard asks for, ready to paste. The images are in this folder.
+Everything the store dashboards ask for, ready to paste: Edge Add-ons, Firefox Add-ons, Opera
+add-ons and, later, the Chrome Web Store. The images are in this folder. `README.md` says
+which field goes where in each store.
 
-## Store listing tab
+## Listing
 
 **Name** (from the manifest): Kept: save to your library
 
 **Summary** (from the manifest, 132 characters at most):
 Save images, videos, any part of a page, screenshots and notes from any site into the Kept desktop library on Windows.
 
-**Category:** Productivity → Tools
+**Category:** Productivity (Edge, Opera; Chrome: Productivity → Tools). Firefox: Photos,
+Music & Videos, and Download Management.
 
 **Language:** English
 
@@ -51,7 +54,14 @@ Kept is free. Get the app at https://github.com/nkcbuilds/kept
 
 **Support URL:** https://github.com/nkcbuilds/kept/issues
 
-## Privacy tab
+**License:** MIT
+
+## Privacy
+
+**Firefox's data collection question** (the manifest already answers it): the extension
+collects no data. What the user saves goes to their own Kept app on the same computer and
+nowhere else.
+
 
 **Single purpose:**
 Save images, videos, links, page screenshots and notes from web pages into the user's own Kept library, an app running on the same computer.
@@ -70,7 +80,7 @@ Save images, videos, links, page screenshots and notes from web pages into the u
 
 **Remote code:** No, I am not using remote code. All code is in the package.
 
-**Data usage** — tick these, since saving sends them to the user's own Kept app:
+**Data usage** (Chrome's form). Tick these, since saving sends them to the user's own Kept app:
 - Website content (the images, videos and screenshots the user saves)
 - Web history (the address and title of a page the user saves)
 
@@ -81,13 +91,16 @@ Leave every other type unticked. Then certify all three statements:
 
 **Privacy policy URL:** https://github.com/nkcbuilds/kept/blob/main/docs/privacy.md
 
-## Distribution tab
+## Distribution
 
 - Visibility: Public
 - Regions: All regions
 - Pricing: Free
 
-## Note for the reviewer (Test instructions tab)
+## Note for the reviewer
+
+For Edge's Notes for certification, Firefox's Notes to reviewer, Opera's moderator notes and
+Chrome's Test instructions tab.
 
 ```
 The extension sends items to the Kept desktop app on the same Windows PC (http://127.0.0.1:47821). To test it end to end, install Kept from https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe, open it, then right-click an image or video on any site and choose Save to Kept. Without the app running, the popup says "Kept isn't running" and saving shows the same message.

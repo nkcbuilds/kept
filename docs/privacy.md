@@ -29,11 +29,29 @@ in your browser's extension storage.
 
 ## What leaves your computer
 
-Nothing is sent to us or to any other server. Kept has no accounts, analytics, tracking or ads.
+Nothing is sent to us. Kept has no accounts, analytics, tracking or ads.
 To save an image or video, the file is downloaded from the site that hosts it, just as your
 browser would download it. When you save a link, Kept loads that page to get its title and
 preview image. Kept's update check asks GitHub whether a newer version of the app
 exists.
+
+## Describing and tagging with AI (off unless you turn it on)
+
+Kept can ask a model to name, describe and tag what you save. Nothing is sent anywhere until
+you choose a provider in Settings › AI, and then it goes only to the one you chose:
+
+- **Claude Code** or **Codex**: Kept runs the app you installed, signed in with your own
+  account, and it sends the item to Anthropic or OpenAI under that account's terms.
+- **An API key** (Anthropic, OpenAI or Google Gemini): Kept sends the item to that company's
+  API with your key, under your agreement with them. The key is kept in Windows Credential
+  Manager on your computer, not in a file.
+- **A local model** (Ollama, LM Studio): Kept sends the item to the address you set, which is
+  normally this computer, so nothing leaves it.
+
+For each item it sends the picture (at most 1280 pixels across; for a video, a frame and a
+strip of frames), its name, the page it came from, your notes on it, the text read from it,
+and the most used tags in your library. It does this when you ask (Describe and tag with
+AI) or, if you turn on automatic tagging, for each item you save after that.
 
 ## Sharing and selling
 

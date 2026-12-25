@@ -1,12 +1,19 @@
 # The Kept browser extension
 
-Save images, video, links and whole pages into Kept straight from Chrome, Edge, Brave or Arc.
+Save images, video, links and whole pages into Kept straight from Edge, Firefox, Opera, Chrome
+or Brave.
 
 ![The batch picker saving images from a page](images/extension.jpg)
 
 ## Install
 
-1. Open `chrome://extensions` (or `edge://extensions`) and turn on **Developer mode**.
+Kept's extension is on its way to Edge Add-ons, Firefox Add-ons and Opera add-ons; once it's
+listed there, install it from the store and it updates itself. Until then:
+
+**Edge, Opera, Chrome or Brave**
+
+1. Open `edge://extensions` (`opera://extensions`, `chrome://extensions`) and turn on
+   **Developer mode**.
 2. Click **Load unpacked** and choose the `extension` folder inside your Kept folder
    (`%LOCALAPPDATA%\Programs\Kept\extension` once Kept is installed).
 3. Keep Kept running; sitting in the tray is enough. The popup shows your library's name when
@@ -14,8 +21,16 @@ Save images, video, links and whole pages into Kept straight from Chrome, Edge, 
 
 When Kept updates, it updates the files in that folder and the extension reloads itself into
 the new version within a few minutes (or at once, the next time you save something). Tabs that
-are already open keep working without a refresh. Leave Developer mode on: Chrome turns off
+are already open keep working without a refresh. Leave Developer mode on: the browser turns off
 unpacked extensions without it.
+
+**Firefox**
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and choose `manifest.json` in
+   `%LOCALAPPDATA%\Kept\extension-firefox` (Settings → Extension in Kept opens it).
+
+Firefox keeps a temporary add-on until it closes. The copy from Firefox Add-ons stays.
 
 ## What it does
 
@@ -52,7 +67,9 @@ unpacked extensions without it.
 
 ## Shortcuts
 
-Change them at `chrome://extensions/shortcuts`.
+Change them at `edge://extensions/shortcuts` (`opera://extensions/shortcuts`,
+`chrome://extensions/shortcuts`), or in Firefox at `about:addons` → ⚙ → **Manage Extension
+Shortcuts**.
 
 | Shortcut | Action |
 | --- | --- |

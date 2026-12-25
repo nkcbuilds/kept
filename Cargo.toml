@@ -26,6 +26,10 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 ab_glyph = "0.2"
 ttf-parser = "0.25"
 windows-registry = "0.6"
+anthropic = { version = "0.5.0", default-features = false, features = ["reqwest", "rt-tokio", "rustls", "schemars"] }
+schemars = "1.2.3"
+tokio = { version = "1.55.0", features = ["rt"] }
+base64 = "0.23.1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -39,6 +43,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Security_Credentials",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",

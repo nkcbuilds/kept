@@ -305,12 +305,25 @@ fn single(s: &State, it: &Item) -> El {
         col()
             .w_full()
             .gap(8.0)
-            .child(row().gap(6.0).items_center().child(icon(&ic::BOT, 12.0).color(th::label())).child(section_label("Description for agents")))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(icon(&ic::BOT, 12.0).color(th::label()))
+                    .child(section_label("Description for agents"))
+                    .child(el().grow(1.0))
+                    .child(icon_btn("ins-ai", &ic::SPARKLE, "Describe and tag with AI", false, move |s: &mut State, tx: &mut Tx| {
+                        let ids = s.selection.clone();
+                        actions::ai_describe(s, ids, tx)
+                    })),
+            )
             .child(focus_track(
                 area("ins-desc", &s.ins.desc, "What this is and why you kept it. Agents read this.", 60.0, |s: &mut State| &mut s.ins.desc)
                     .on_input_change(|s: &mut State, _| save_field(s, Field::Desc)),
                 Field::Desc,
-            )),
+            ))
+            .children((!it.ai_by.is_empty()).then(|| text(format!("Tagged by {}", it.ai_by)).font(th::TINY).color(th::faint()))),
     );
     c = c.child(block(
         "Notes",

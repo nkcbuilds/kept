@@ -1,6 +1,7 @@
 # Push a tag like v0.3.1 (matching Cargo.toml's version) and this builds Kept on Windows, runs
 # the tests, packages it with package.ps1 and publishes a GitHub release with Kept-Setup.exe
-# (what people download), the app zip (what Kept's updater downloads) and the extension zip. The tag's message becomes the notes.
+# (what people download), the app zip (what Kept's updater downloads) and the extension zips
+# (one for Edge and Opera, one for Firefox). The tag's message becomes the notes.
 # When extension/ changed since the last tag, the extension also goes to the Chrome Web Store
 # (once its secrets are set; see store/README.md).
 name: Release
@@ -46,7 +47,8 @@ jobs:
           $tag = "${{ github.ref_name }}"
           git tag -l --format='%(contents)' $tag | Out-File -Encoding utf8 notes.md
           if (-not (Get-Content notes.md -Raw).Trim()) { "Kept $v" | Out-File -Encoding utf8 notes.md }
-          gh release create $tag "dist/Kept-Setup.exe" "dist/Kept-$v-windows-x64.zip" "dist/Kept-extension-$v.zip" --title "Kept $v" --notes-file notes.md
+          $ext = (Get-ChildItem dist/Kept-extension-*.zip).FullName
+          gh release create $tag "dist/Kept-Setup.exe" "dist/Kept-$v-windows-x64.zip" @ext --title "Kept $v" --notes-file notes.md
 
       - name: Send the extension to the Chrome Web Store
         shell: pwsh
@@ -65,4 +67,5 @@ jobs:
             $new = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
             if ($old -eq $new) { throw "extension/ changed since $prev but its manifest version is still $new. Bump it in extension/manifest.json." }
           }
-          ./store/publish.ps1 -Zip "dist/Kept-extension-${{ steps.version.outputs.version }}.zip"
+          $zip = (Get-ChildItem dist/Kept-extension-*.zip | Where-Object Name -notlike '*-firefox.zip' | Select-Object -First 1).FullName
+          ./store/publish.ps1 -Zip $zip

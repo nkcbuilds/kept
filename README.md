@@ -34,7 +34,8 @@ Keep the thing the moment you see it, without breaking your flow.
 
 - **Collections** with their own colour and icon, nested as deep as you like. One item can live in several.
 - **Tags, ratings and likes**, and **smart folders** that fill themselves from rules.
-- **Search** by name, notes, link or tag (`#poster -draft`), then narrow by **colour**, shape, type, format, rating or date.
+- **Search** by name, notes, link, tag (`#poster -draft`) or the text in a picture, then narrow by **colour**, shape, type, format, rating or date.
+- **Describe and tag with AI**: a model you choose names, describes and tags what you save, by hand or automatically. Use the Claude Code or Codex you already have, your own Anthropic, OpenAI or Gemini key, or a local model in Ollama or LM Studio (Settings → AI). Nothing is sent anywhere until you pick one.
 - **Find similar** shows pictures that look alike, even recoloured or cropped. **Duplicates** finds the copies you already have.
 - Four ways to look: **Grid**, **Masonry**, **Tiles**, or a sortable **List**.
 
@@ -80,7 +81,7 @@ Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smo
 
 1. [Download **Kept-Setup.exe**](https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe) and open it. Kept installs and opens in a few seconds, with no admin rights and nothing to click through. Uninstall it any time from Windows Settings → Apps.
 2. If Windows says it protected your PC, click **More info**, then **Run anyway**. Kept isn't code-signed yet, so Windows doesn't recognise it.
-3. Add the [browser extension](docs/extension.md) for Chrome, Edge, Brave or Arc.
+3. Add the [browser extension](docs/extension.md) for Edge, Firefox, Opera, Chrome or Brave.
 
 <details>
 <summary><b>Keyboard shortcuts</b></summary>

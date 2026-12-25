@@ -118,6 +118,83 @@ fn write_bundle(to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The add-on's id on Firefox; it can never change once Kept is on addons.mozilla.org.
+pub const FIREFOX_ID: &str = "kept-extension@nkcbuilds.github.io";
+
+/// Firefox's manifest, made from the one Chrome, Edge and Opera use: Firefox runs the
+/// background as a page that loads its scripts in order (it has no service workers for
+/// extensions), and wants an id and a statement on data collection.
+pub fn firefox_manifest(chromium: &[u8]) -> Result<Vec<u8>, String> {
+    let mut m: serde_json::Value = serde_json::from_slice(chromium).map_err(|e| e.to_string())?;
+    let o = m.as_object_mut().ok_or("manifest.json isn't an object")?;
+    o.insert("background".into(), serde_json::json!({ "scripts": ["quality.js", "background.js"] }));
+    o.insert(
+        "browser_specific_settings".into(),
+        serde_json::json!({ "gecko": { "id": FIREFOX_ID, "strict_min_version": "140.0", "data_collection_permissions": { "required": ["none"] } } }),
+    );
+    serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())
+}
+
+/// The bundled extension's files for a browser: `firefox` swaps in Firefox's manifest.
+fn extension_files(firefox: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    for (rel, bytes) in bundle::FILES {
+        let Some(rel) = rel.strip_prefix("extension/") else { continue };
+        let bytes = if firefox && rel == "manifest.json" { firefox_manifest(bytes)? } else { bytes.to_vec() };
+        out.push((rel.to_string(), bytes));
+    }
+    Ok(out)
+}
+
+/// The extension for Firefox as a folder, to load with about:debugging › Load Temporary
+/// Add-on. Written next to Kept's tools (and rewritten when Kept changes).
+pub fn firefox_extension_path() -> PathBuf {
+    crate::tools::dir().parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("extension-firefox")
+}
+
+pub fn firefox_extension_dir() -> Result<PathBuf, String> {
+    let dir = firefox_extension_path();
+    let files = extension_files(true)?;
+    let stamp = dir.join(".kept-version");
+    let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), files.iter().map(|(_, b)| b.len()).sum::<usize>());
+    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(version.as_str()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, bytes) in &files {
+            let dst = dir.join(rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dst, bytes).map_err(|e| format!("couldn't write {rel}: {e}"))?;
+        }
+        let _ = std::fs::write(&stamp, version);
+    }
+    Ok(dir)
+}
+
+/// `kept pack-extension <folder>`: the zips the browser stores take, one for Edge and Opera
+/// (and Chrome) and one for Firefox, with forward slashes in their paths as the stores require.
+pub fn pack_extensions(out: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let manifest = extension_files(false)?.into_iter().find(|(r, _)| r == "manifest.json").map(|(_, b)| b).ok_or("no manifest.json")?;
+    let version = serde_json::from_slice::<serde_json::Value>(&manifest).ok().and_then(|v| v["version"].as_str().map(str::to_string)).ok_or("no version in manifest.json")?;
+    let mut made = Vec::new();
+    for (firefox, name) in [(false, format!("Kept-extension-{version}.zip")), (true, format!("Kept-extension-{version}-firefox.zip"))] {
+        let path = out.join(name);
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut files = extension_files(firefox)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, bytes) in files {
+            z.start_file(rel.replace('\\', "/"), opts).map_err(|e| e.to_string())?;
+            z.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+        z.finish().map_err(|e| e.to_string())?;
+        made.push(path);
+    }
+    Ok(made)
+}
+
 /// Drop the "downloaded from the internet" mark that copying keeps, so Windows doesn't warn
 /// every time the installed Kept starts.
 fn unblock(file: &Path) {
@@ -365,6 +442,22 @@ fn start_after_exit(exe: &Path) {
 mod tests {
     use super::{is_cargo_output, newer};
     use std::path::Path;
+
+    #[test]
+    fn firefox_gets_its_own_manifest() {
+        let chromium = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/extension/manifest.json")).unwrap();
+        let ff: serde_json::Value = serde_json::from_slice(&super::firefox_manifest(&chromium).unwrap()).unwrap();
+        let cr: serde_json::Value = serde_json::from_slice(&chromium).unwrap();
+        assert_eq!(ff["background"]["scripts"], serde_json::json!(["quality.js", "background.js"]));
+        assert!(ff["background"]["service_worker"].is_null());
+        assert_eq!(ff["browser_specific_settings"]["gecko"]["id"], super::FIREFOX_ID);
+        // Everything else is as Chrome, Edge and Opera have it.
+        for k in ["version", "permissions", "host_permissions", "content_scripts", "commands", "web_accessible_resources", "action"] {
+            assert_eq!(ff[k], cr[k], "{k}");
+        }
+        let files = super::extension_files(true).unwrap();
+        assert!(files.iter().any(|(r, _)| r == "quality.js") && files.iter().all(|(r, _)| !r.contains('\\')));
+    }
 
     #[test]
     fn cargo_builds() {

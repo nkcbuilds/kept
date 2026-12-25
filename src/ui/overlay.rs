@@ -677,7 +677,10 @@ fn dialog(key: &str, title: &str, width: f32, body: El, footer: El) -> El {
             .fill(Color::srgb(0x222222))
             .border(1.0, Color::srgba(0xffffff14))
             .shadow(24.0, 64.0, Color::srgba(0x000000b3))
-            .modal(true, |s: &mut State| s.modal = None)
+            .modal(true, |s: &mut State| {
+                actions::ai_commit(s);
+                s.modal = None
+            })
             .child(
                 row()
                     .w_full()
@@ -687,7 +690,10 @@ fn dialog(key: &str, title: &str, width: f32, body: El, footer: El) -> El {
                     .items_center()
                     .justify_between()
                     .child(text(title.to_string()).font(TextStyle::new(16.0, 650.0)).color(th::text()))
-                    .child(icon_btn(&format!("{key}-x"), &ic::CLOSE, "Close", false, |s: &mut State, _| s.modal = None)),
+                    .child(icon_btn(&format!("{key}-x"), &ic::CLOSE, "Close", false, |s: &mut State, _| {
+                        actions::ai_commit(s);
+                        s.modal = None
+                    })),
             )
             .child(col().key(format!("{key}-body")).w_full().shrink().min_h(0.0).px(22.0).pb(8.0).gap(14.0).child(body).scroll(ScrollSpec::default()))
             .child(row().w_full().px(22.0).pt(14.0).pb(18.0).gap(8.0).justify_end().child(footer)),
@@ -1040,7 +1046,13 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                         .child(text(t.to_string()).font(th::SMALL_M).color(if on { th::black() } else { th::text() }))
                         .children((i == super::tab::ABOUT as usize && s.update_pending()).then(|| el().size(6.0, 6.0).radius(3.0).fill(th::accent()))),
                 )
-                .on_press(move |s: &mut State| s.modal = Some(Modal::Settings { tab: i as u8 })),
+                .on_press(move |s: &mut State| {
+                    actions::ai_commit(s);
+                    s.modal = Some(Modal::Settings { tab: i as u8 });
+                    if i as u8 == super::tab::AI {
+                        actions::ai_check(s);
+                    }
+                }),
         );
     }
     let port = crate::server::port();
@@ -1146,21 +1158,33 @@ fn settings_dialog(s: &State, tab: u8) -> El {
         super::tab::CAPTURE => capture_tab(s),
         super::tab::PLUGINS => plugins_tab(s),
         super::tab::ABOUT => about_tab(s),
+        super::tab::AI => ai_tab(s),
         super::tab::EXTENSION => {
             let dir = extension_dir();
             let d2 = dir.clone();
+            let ff = crate::install::firefox_extension_path();
             col()
                 .w_full()
                 .gap(14.0)
-                .child(text("The Kept extension saves from Chrome, Edge, Brave and Arc straight into this library. Right-click anything to save the real file under it (the full image, or the best video), point and click to save any part of a page, hover and press Save, drag onto a folder, pick all the images and videos on a page, or capture an area or the full page.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
-                .child(section_label("Install"))
-                .child(text("1. Open chrome://extensions (or edge://extensions).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
+                .child(text("The Kept extension saves from Edge, Firefox, Opera, Chrome and Brave straight into this library. Right-click anything to save the real file under it (the full image, or the best video), point and click to save any part of a page, hover and press Save, drag onto a folder, pick all the images and videos on a page, or capture an area or the full page.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+                .child(section_label("Edge, Opera, Chrome and Brave"))
+                .child(text("1. Open edge://extensions (opera://extensions in Opera, chrome://extensions in Chrome).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
                 .child(code_block("ext-path", dir.to_string_lossy().to_string()))
                 .child(row().child(button("ext-open", "Open extension folder", true, move |_: &mut State, tx: &mut Tx| {
                     let _ = tx.open_path(&d2);
                 })))
+                .child(section_label("Firefox"))
+                .child(text("1. Open about:debugging#/runtime/this-firefox.\n2. Choose \u{201c}Load Temporary Add-on\u{2026}\u{201d} and pick manifest.json in this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
+                .child(code_block("ext-ff-path", ff.to_string_lossy().to_string()))
+                .child(row().child(button("ext-ff-open", "Open Firefox folder", false, |s: &mut State, tx: &mut Tx| match crate::install::firefox_extension_dir() {
+                    Ok(d) => {
+                        let _ = tx.open_path(&d);
+                    }
+                    Err(e) => s.toast(format!("Couldn't make the Firefox folder: {e}"), tx),
+                })))
+                .child(text("Firefox keeps a temporary add-on until it closes. The copy from Firefox Add-ons stays and updates itself.").font(th::SMALL.lh(18.0)).color(th::faint()).wrap())
                 .child(section_label("In the browser"))
-                .child(text("Alt+Shift+K  Popup  ·  Alt+Shift+E  Pick an element  ·  Alt+Shift+S  Save page  ·  Alt+Shift+A  Capture area\nAlt+right-click  Save what's under the pointer  ·  Drag an image  Drop it on a folder\nChange shortcuts at chrome://extensions/shortcuts")
+                .child(text("Alt+Shift+K  Popup  \u{b7}  Alt+Shift+E  Pick an element  \u{b7}  Alt+Shift+S  Save page  \u{b7}  Alt+Shift+A  Capture area\nAlt+right-click  Save what's under the pointer  \u{b7}  Drag an image  Drop it on a folder\nChange shortcuts at edge://extensions/shortcuts, or in Firefox at about:addons \u{203a} \u{2699} \u{203a} Manage Extension Shortcuts")
                     .font(th::SMALL.lh(19.0))
                     .color(th::muted())
                     .wrap())
@@ -1211,8 +1235,270 @@ fn settings_dialog(s: &State, tab: u8) -> El {
             .gap(16.0)
             .child(tabbar)
             .child(col().key(format!("set-body-{tab}")).w_full().h(520.0).child(body).scroll(ScrollSpec::default())),
-        button("dlg-done", "Done", true, |s: &mut State, _| s.modal = None),
+        button("dlg-done", "Done", true, |s: &mut State, _| {
+            actions::ai_commit(s);
+            s.modal = None
+        }),
     )
+}
+
+fn ai_tab(s: &State) -> El {
+    use crate::ai::{PROVIDERS, Provider};
+    use super::Trial;
+    let chosen = Provider::from_id(&s.settings.ai.provider);
+    // Two across, so the chosen one's settings show without scrolling.
+    let card = |p: Provider| {
+        let on = chosen == Some(p);
+        let (ready, what) = match s.ai.status.get(p.id()) {
+            Some((r, w)) => (Some(*r), w.clone()),
+            None => (None, if s.ai.checking { "Checking…".to_string() } else { " ".to_string() }),
+        };
+        let radio = el()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .center()
+            .border(1.5, if on { th::accent() } else { th::line_strong() })
+            .children(on.then(|| el().size(8.0, 8.0).radius(4.0).fill(th::accent())));
+        row()
+            .key(format!("ai-p-{}", p.id()))
+            .grow(1.0)
+            .shrink()
+            .w(0.0)
+            .gap(11.0)
+            .px(13.0)
+            .py(10.0)
+            .radius(10.0)
+            .items_center()
+            .fill(th::field())
+            .border(1.0, if on { th::accent() } else { Color::TRANSPARENT })
+            .role("radio")
+            .label(p.name())
+            .checked(on)
+            .cursor(Cursor::Pointer)
+            .hover_fill(th::hover())
+            .child(radio)
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(text(p.name()).font(th::BODY_M).color(th::text()).single_line())
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(match ready {
+                                Some(true) => th::ok(),
+                                Some(false) => th::faint(),
+                                None => Color::TRANSPARENT,
+                            }))
+                            .child(text(what).font(th::TINY).color(if ready == Some(true) { th::text() } else { th::muted() }).single_line()),
+                    ),
+            )
+            .on_press(move |s: &mut State| actions::ai_pick(s, p))
+    };
+    let mut list = col().key("ai-providers").w_full().gap(8.0);
+    for pair in PROVIDERS.chunks(2) {
+        list = list.child(row().w_full().gap(8.0).children(pair.iter().map(|&p| card(p))));
+    }
+    let mut c = col()
+        .w_full()
+        .gap(14.0)
+        .child(text("Kept can look at what you save and give it a name, a description and tags, so search finds it later. Choose who does the looking. Nothing is sent anywhere until you pick one.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+        .child(list);
+    let Some(p) = chosen else {
+        return c;
+    };
+    // The chosen provider: its model, key or server, and a trial run.
+    let placeholder = match p {
+        Provider::ClaudeCode => "The model Claude Code is set to".to_string(),
+        Provider::Codex => "The model Codex is set to".to_string(),
+        Provider::Local => "The first model the server has".to_string(),
+        _ => p.default_model().to_string(),
+    };
+    let model_hint = match p {
+        Provider::ClaudeCode => "opus, sonnet, haiku, or a full model name. Uses your Claude plan.",
+        Provider::Codex => "Leave it empty for the model Codex is set to, or name one. Uses your ChatGPT plan.",
+        Provider::Anthropic => "Any Claude model your key can use. Choose lists them.",
+        Provider::OpenAi | Provider::Gemini => "A model that can read pictures. Choose lists what your key can use.",
+        Provider::Local => "A vision model, such as qwen2.5vl, gemma3 or llava. Choose lists what the server has.",
+    };
+    let ready = s.ai.status.get(p.id()).map(|(r, w)| (*r, w.as_str()));
+    let hint = match (p, ready) {
+        (Provider::ClaudeCode, Some((false, "Not installed"))) => Some("Install Claude Code from claude.com/claude-code, then come back here."),
+        (Provider::ClaudeCode, Some((false, _))) => Some("Open a terminal, run claude and sign in, then come back here."),
+        (Provider::Codex, Some((false, "Not installed"))) => Some("Install the Codex CLI from developers.openai.com/codex, then come back here."),
+        (Provider::Codex, Some((false, _))) => Some("Open a terminal, run codex login and sign in, then come back here."),
+        (Provider::Local, Some((false, _))) => Some("Start Ollama or LM Studio's server, then come back here."),
+        _ => None,
+    };
+    c = c
+        .child(section_label(&format!("{} settings", p.name())))
+        .child(text(p.blurb()).font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+        .children(hint.map(|h| {
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(text(h).font(th::SMALL.lh(18.0)).color(th::text()).wrap().grow(1.0).shrink())
+                .child(button("ai-recheck", if s.ai.checking { "Checking…" } else { "Check again" }, false, |s: &mut State, _| actions::ai_check(s)))
+        }))
+        .child(labeled(
+        "Model",
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(field("ai-model", &s.ai.model, &placeholder, |s: &mut State| &mut s.ai.model).grow(1.0).shrink().on_focus_change(|s: &mut State, f, _| {
+                        if !f {
+                            actions::ai_commit(s)
+                        }
+                    }))
+                    .children((p != Provider::Codex).then(|| {
+                        button("ai-model-choose", if s.ai.listing { "Listing…" } else { "Choose…" }, false, |s: &mut State, _| actions::ai_models_menu(s))
+                    })),
+            )
+            .child(text(model_hint).font(th::SMALL.lh(17.0)).color(th::faint()).wrap()),
+    ));
+    if p.uses_key() {
+        let saved = crate::ai::saved_key(p);
+        let key_box = match saved {
+            Some(k) => row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(icon(&ic::G_CHECK, 14.0).color(th::ok()))
+                .child(
+                    text(format!("Saved in Windows Credential Manager, ending in {}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()))
+                        .font(th::SMALL)
+                        .color(th::text())
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(button("ai-key-remove", "Remove", false, |s: &mut State, tx: &mut Tx| actions::ai_remove_key(s, tx))),
+            None => {
+                let url = p.key_url();
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(field("ai-key", &s.ai.key, "Paste your API key", |s: &mut State| &mut s.ai.key).secure().grow(1.0).shrink().on_submit(|s: &mut State, tx: &mut Tx| actions::ai_save_key(s, tx)))
+                            .child(button("ai-key-save", "Save key", true, |s: &mut State, tx: &mut Tx| actions::ai_save_key(s, tx))),
+                    )
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .child(text("Kept keeps it in Windows Credential Manager, never in a file.").font(th::SMALL).color(th::faint()))
+                            .child(text("Get a key").font(th::SMALL).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url(url);
+                            })),
+                    )
+            }
+        };
+        c = c.child(labeled("API key", key_box));
+    }
+    if p == Provider::Local {
+        c = c.child(labeled(
+            "Server",
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(field("ai-url", &s.ai.url, crate::ai::DEFAULT_LOCAL_URL, |s: &mut State| &mut s.ai.url).on_focus_change(|s: &mut State, f, _| {
+                    if !f {
+                        actions::ai_commit(s);
+                        actions::ai_check(s);
+                    }
+                }))
+                .child(text("Ollama answers at http://localhost:11434/v1 once it's running (ollama pull qwen2.5vl gets a model). In LM Studio, start the server and use http://localhost:1234/v1.").font(th::SMALL.lh(17.0)).color(th::faint()).wrap()),
+        ));
+    }
+    let target = if s.selection.is_empty() { "your newest picture" } else { "the selected item" };
+    let running = matches!(s.ai.trial, Trial::Running(_));
+    c = c.child(
+        row()
+            .gap(10.0)
+            .items_center()
+            .child(button("ai-try", if running { "Looking…" } else { "Try it" }, false, |s: &mut State, tx: &mut Tx| {
+                if !matches!(s.ai.trial, super::Trial::Running(_)) {
+                    actions::ai_try(s, tx)
+                }
+            }))
+            .child(text(format!("Shows what it would write for {target}, without changing anything.")).font(th::SMALL).color(th::muted()).wrap().shrink()),
+    );
+    let trial = match &s.ai.trial {
+        Trial::None => None,
+        Trial::Running(name) => Some(col().child(text(format!("Looking at \u{201c}{name}\u{201d}…")).font(th::SMALL).color(th::muted()))),
+        Trial::Failed(e) => Some(col().child(text(e.clone()).font(th::SMALL.lh(18.0)).color(th::danger()).wrap())),
+        Trial::Done { name, s: sug, secs } => {
+            let mut tags = row().w_full().flex_wrap().gap(6.0);
+            for t in &sug.tags {
+                tags = tags.child(super::widgets::chip(&format!("ai-tag-{t}"), t, None));
+            }
+            Some(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(text(sug.title.clone()).font(th::BODY_M).color(th::text()).wrap())
+                    .child(text(sug.description.clone()).font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
+                    .child(tags)
+                    .child(text(format!("For \u{201c}{name}\u{201d} in {secs:.1} s. Nothing was changed.")).font(th::TINY).color(th::faint()).wrap()),
+            )
+        }
+    };
+    if let Some(t) = trial {
+        c = c.child(col().key("ai-trial").w_full().padding(12.0).radius(10.0).fill(th::field()).child(t));
+    }
+    let untagged = actions::ai_untagged(s).len();
+    c.child(section_label("What it does"))
+        .child(switch_row(
+            "ai-auto",
+            "Describe and tag new items automatically",
+            "What you save from now on gets tags, a description and, if it needs one, a name, a moment after it arrives. Items you already have are left alone.",
+            s.settings.ai.auto,
+            true,
+            |s: &mut State, _| {
+                let a = &mut s.settings.ai;
+                a.auto = !a.auto;
+                if a.auto {
+                    a.auto_since = crate::library::now_ms();
+                }
+                s.save_settings();
+            },
+        ))
+        .child(switch_row(
+            "ai-rename",
+            "Rename items whose names say nothing",
+            "IMG_2041.jpg, Screenshot 2026-03-01 or a page title shared by many items gets a real name. Names you chose are kept.",
+            s.settings.ai.rename,
+            true,
+            |s: &mut State, _| {
+                s.settings.ai.rename = !s.settings.ai.rename;
+                s.save_settings();
+            },
+        ))
+        .children((untagged > 0).then(|| {
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(button("ai-untagged", &if untagged == 1 { "Describe and tag 1 item without tags".to_string() } else { format!("Describe and tag {untagged} items without tags") }, false, |s: &mut State, tx: &mut Tx| {
+                    let ids = actions::ai_untagged(s);
+                    actions::ai_describe(s, ids, tx);
+                }))
+        }))
+        .child(
+            text("For each item Kept sends its picture (at most 1280 pixels across; for a video, a frame and a strip of frames), its name, link, notes, the text read from it and your library's most used tags. Tags are added, never removed, and a description you wrote is never replaced. Right-click items › Describe and tag with AI to do it by hand.")
+                .font(th::SMALL.lh(18.0))
+                .color(th::faint())
+                .wrap(),
+        )
 }
 
 fn capture_tab(s: &State) -> El {

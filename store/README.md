@@ -1,34 +1,110 @@
-# Publishing the extension to the Chrome Web Store
+# Publishing the extension
+
+Kept's extension goes on three stores that are free to publish on: **Microsoft Edge Add-ons**,
+**Firefox Add-ons** and **Opera add-ons**. People who install it from a store get updates
+automatically. The Chrome Web Store charges a one-time US$5 fee, so it waits. Its steps are at
+the end of this page.
 
 The listing text, privacy answers and images are in this folder (`listing.md`, `*.png`). The
-privacy policy is `docs/privacy.md`. After the first version is approved, every release that
-changes `extension/` is sent to the store by GitHub Actions.
+privacy policy is `docs/privacy.md`.
 
-## The first time (by hand, about 30 minutes)
+## The packages
 
-1. **Register.** Open the [Developer Dashboard](https://chrome.google.com/webstore/devconsole)
-   with the Google account that will own Kept on the store. It needs 2-Step Verification on.
-   Accept the agreement and pay the one-time US$5 fee. Set a publisher name ("Kept") and
-   verify the contact email. When it asks about trader status (an EU rule), Kept is free, so
-   non-trader is the usual answer.
-2. **Upload.** Click **New item** and upload `Kept-extension-<version>.zip` from the latest
-   [GitHub release](https://github.com/nkcbuilds/kept/releases/latest).
-3. **Fill in the tabs** from `listing.md`: Store listing (description, category, images),
-   Privacy (single purpose, one line per permission, data usage, privacy policy URL),
-   Distribution (public, all regions, free) and Test instructions.
-4. **Submit for review.** Most reviews finish within a few days. Google says it can take a few
-   weeks, and extensions that can read every site (`<all_urls>`, which Kept needs) are looked
-   at more closely, so plan on one to three weeks for the first one. You'll get an email.
-   Choose to publish automatically once it passes.
+Every GitHub release carries two zips. You can also make them yourself with
+`kept.exe pack-extension dist`:
 
-## Automatic updates from then on (about 15 minutes, once)
+| File | For |
+| --- | --- |
+| `Kept-extension-<version>.zip` | Edge Add-ons and Opera add-ons (and Chrome, later) |
+| `Kept-extension-<version>-firefox.zip` | Firefox Add-ons |
 
-1. In [Google Cloud Console](https://console.cloud.google.com), create a project and enable
-   the **Chrome Web Store API**.
-2. Under **IAM & Admin → Service accounts**, create a service account (no roles needed),
-   then **Keys → Add key → JSON** and download the file.
-3. In the Developer Dashboard, **Account** → add the service account's email address.
-4. Add three repository secrets (Settings → Secrets and variables → Actions, or the `gh` CLI):
+Both are built from `extension/`. Firefox's copy has its own `manifest.json`, which
+`kept.exe` writes from the shared one: Firefox runs the background as a page rather than a
+service worker, and it needs an add-on id (`kept-extension@nkcbuilds.github.io`, which can't
+change once it's on the store) and a statement on data collection (none).
+
+Before you upload, check the Firefox zip with Mozilla's linter:
+
+```
+npx web-ext lint --source-dir "%LOCALAPPDATA%\Kept\extension-firefox"
+```
+
+## Microsoft Edge Add-ons (about 20 minutes, then up to 7 business days of review)
+
+1. **Register.** Open [Partner Center](https://partner.microsoft.com/dashboard/microsoftedge/overview)
+   with the Microsoft account that will own Kept on the store, and enrol in the Microsoft Edge
+   program. It's free. Choose an individual account and set the publisher name to "Kept".
+2. **Create the extension.** Click **Create new extension** and upload
+   `Kept-extension-<version>.zip`.
+3. **Availability.** Public, all markets.
+4. **Properties.** Category: Productivity. Privacy policy URL, website and support from
+   `listing.md`. It doesn't take payments, and it has no mature content.
+5. **Store listing (English).** Description from `listing.md`. Logo: `../assets/kept.png`
+   (256 × 256). Small promo tile: `promo-small.png`. Screenshots: `screenshot-1.png` to
+   `screenshot-5.png`. Large promo tile (optional): `promo-marquee.png`.
+6. **Submit.** Paste the reviewer note from `listing.md` into **Notes for certification**.
+   Microsoft emails you when the review finishes, which takes up to 7 business days.
+
+**Updates:** raise `version` in `extension/manifest.json`, then upload the new zip in Partner
+Center under **Extension › Packages**. Edge updates everyone's copy in the background.
+
+## Firefox Add-ons (about 20 minutes; usually listed within a day)
+
+1. **Sign in.** Open the [Developer Hub](https://addons.mozilla.org/developers/) with a
+   Mozilla account. It's free. Submitting needs two-step authentication turned on.
+2. **Submit a New Add-on.** Choose **On this site**, so Firefox Add-ons lists it and updates
+   it. Upload `Kept-extension-<version>-firefox.zip`. The validator runs at once; it should
+   report no errors.
+3. **Source code.** Answer **No**: nothing in the package is minified, bundled or generated.
+4. **Describe it.** Name, summary and description from `listing.md`. Categories:
+   **Photos, Music & Videos** and **Download Management**. Homepage, support site and
+   support email from `listing.md`. License: **MIT**. Privacy policy: paste the text of
+   `docs/privacy.md`. Add the screenshots from this folder.
+5. **Notes to reviewer.** Paste the reviewer note from `listing.md`.
+6. **Submit.** Firefox Add-ons signs it within minutes and usually lists it within a day. A
+   person may review it again later; you'll get an email if they need anything.
+
+**Updates:** raise the version, then **Upload New Version** with the new Firefox zip.
+
+To give someone a signed copy without listing it, choose **On your own** in step 2 instead.
+Firefox Add-ons signs the zip and gives back an `.xpi` that installs by dropping it on
+Firefox. Copies installed that way don't update themselves.
+
+## Opera add-ons (about 15 minutes; reviews can take a few weeks)
+
+1. **Sign in.** Open the [Opera add-ons developer page](https://addons.opera.com/developer/)
+   with an Opera account and accept the terms. It's free.
+2. **Upload.** Choose **Upload package** and pick `Kept-extension-<version>.zip`, the same
+   file Edge takes.
+3. **Describe it.** Category: Productivity. Summary, description, homepage, support and
+   privacy policy from `listing.md`. Icon: `../extension/icons/icon128.png`. Add the
+   screenshots from this folder.
+4. **Submit for moderation.** Opera's moderators test by hand, so put the reviewer note from
+   `listing.md` in the notes. It can take a few weeks.
+
+**Updates:** upload the new zip as a new version of the same add-on.
+
+## Until the stores list it
+
+- **Edge, Opera, Chrome and Brave:** Settings › Extension in Kept shows the folder to load
+  with **Load unpacked**. Developer mode has to stay on.
+- **Firefox:** open `about:debugging#/runtime/this-firefox`, choose **Load Temporary
+  Add-on…** and pick `manifest.json` in `%LOCALAPPDATA%\Kept\extension-firefox`. It stays
+  until Firefox closes.
+
+## Chrome Web Store (later)
+
+It needs a one-time US$5 registration fee. The listing in `listing.md` works there as well,
+and the release workflow can upload new versions automatically.
+
+1. **Register** at the [Developer Dashboard](https://chrome.google.com/webstore/devconsole)
+   (2-Step Verification on, pay the fee, publisher name "Kept", non-trader).
+2. **New item:** upload `Kept-extension-<version>.zip`, then fill in the Store listing,
+   Privacy, Distribution and Test instructions tabs from `listing.md`. The first review takes
+   one to three weeks.
+3. **Automatic updates:** in Google Cloud Console, enable the Chrome Web Store API, create a
+   service account with a JSON key, and add the service account's email address under
+   Account in the dashboard. Then set three repository secrets:
 
    ```
    gh secret set CWS_SERVICE_ACCOUNT < path\to\key.json
@@ -36,22 +112,5 @@ changes `extension/` is sent to the store by GitHub Actions.
    gh secret set CWS_EXTENSION_ID      # the 32-letter ID on the item's page
    ```
 
-   Then delete the downloaded key file.
-
-## Shipping an update
-
-1. Change the extension and raise `version` in `extension/manifest.json` (the store rejects
-   an upload whose version isn't higher).
-2. Tag a release as usual (`vX.Y.Z`). The release workflow notices that `extension/` changed,
-   uploads the zip and submits it for review. It stops with an error if the version wasn't
-   raised. To send just the extension, run **Actions → Publish the extension**.
-3. After review (usually a day or two for updates), Chrome updates everyone's copy in the
-   background, normally within a few hours, with no prompt. A new permission is the
-   exception: Chrome then turns the extension off until the user accepts it, so add
-   permissions sparingly.
-
-## Edge
-
-Edge can install straight from the Chrome Web Store. A listing in Microsoft's own store is
-optional and free: [Partner Center](https://partner.microsoft.com/dashboard/microsoftedge)
-takes the same zip.
+   From then on, each release that changes `extension/` (with a higher version) is uploaded
+   and submitted by GitHub Actions.

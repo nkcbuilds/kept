@@ -67,5 +67,12 @@
     return `<span class="kt-tile" style="background:linear-gradient(180deg,${shade(color, 0.18)},${shade(color, -0.12)})">${glyph}</span>`;
   }
 
-  globalThis.KEPT_UI = { ICON, COLLECTION, COLORS, tile, shade };
+  // Puts Kept's own markup (its icons, and text that's been escaped) into an element. It's
+  // parsed in a template, so nothing in it runs, and the result replaces what was there.
+  function setHTML(el, markup) {
+    const doc = new DOMParser().parseFromString(`<template>${markup}</template>`, 'text/html');
+    el.replaceChildren(doc.querySelector('template').content);
+  }
+
+  globalThis.KEPT_UI = { ICON, COLLECTION, COLORS, tile, shade, setHTML };
 })();

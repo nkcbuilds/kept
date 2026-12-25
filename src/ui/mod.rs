@@ -100,8 +100,9 @@ pub mod tab {
     pub const PLUGINS: u8 = 2;
     pub const EXTENSION: u8 = 3;
     pub const AGENTS: u8 = 4;
-    pub const ABOUT: u8 = 5;
-    pub const NAMES: [&str; 6] = ["General", "Capture", "Plugins", "Extension", "Agents", "About"];
+    pub const AI: u8 = 5;
+    pub const ABOUT: u8 = 6;
+    pub const NAMES: [&str; 7] = ["General", "Capture", "Plugins", "Extension", "Agents", "AI", "About"];
 }
 
 #[derive(Clone)]
@@ -302,6 +303,32 @@ pub struct State {
     pub update_progress: f32,
     /// Global shortcuts registered with Windows, to take back when they're turned off.
     pub shortcut_ids: Vec<rune::ShortcutId>,
+    /// Settings › AI.
+    pub ai: AiUi,
+}
+
+/// Settings › AI: its fields, what each provider says about itself, and a trial run.
+#[derive(Default)]
+pub struct AiUi {
+    /// The chosen provider's model; saved when it loses focus or is used.
+    pub model: TextEdit,
+    pub url: TextEdit,
+    /// A key being typed, before it goes to Credential Manager.
+    pub key: TextEdit,
+    /// Each provider's id with whether it's ready and a few words on it.
+    pub status: HashMap<String, (bool, String)>,
+    pub checking: bool,
+    pub listing: bool,
+    pub trial: Trial,
+}
+
+#[derive(Default)]
+pub enum Trial {
+    #[default]
+    None,
+    Running(String),
+    Done { name: String, s: crate::ai::Suggestion, secs: f32 },
+    Failed(String),
 }
 
 impl State {
@@ -362,7 +389,16 @@ impl State {
             update_card: false,
             update_progress: 0.0,
             shortcut_ids: Vec::new(),
+            ai: AiUi::default(),
         };
+        crate::ai::configure(&s.settings.ai);
+        actions::ai_load_fields(&mut s);
+        if !rune::is_headless() {
+            // The Firefox copy of the extension, kept in step with this Kept.
+            std::thread::spawn(|| {
+                let _ = crate::install::firefox_extension_dir();
+            });
+        }
         s.rev = s.store.lock().rev;
         s
     }
@@ -636,6 +672,7 @@ impl State {
     }
 
     pub fn save_settings(&mut self) {
+        crate::ai::configure(&self.settings.ai);
         if rune::is_headless() {
             return; // snapshots and scenes never touch the user's settings
         }
@@ -838,6 +875,19 @@ fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// A filled-in library and selection for headless snapshots (`--scene`).
+fn scene_ai_status(s: &mut State) {
+    for (id, ok, what) in [
+        ("claude-code", true, "Signed in"),
+        ("codex", false, "Not signed in"),
+        ("anthropic", false, "Needs a key"),
+        ("openai", false, "Needs a key"),
+        ("gemini", false, "Needs a key"),
+        ("local", false, "Not running"),
+    ] {
+        s.ai.status.insert(id.into(), (ok, what.into()));
+    }
+}
+
 fn scene_selected(s: &mut State) {
     let (list, _) = s.list();
     if let Some(id) = list.iter().find(|id| s.store.lock().get(id).is_some_and(|it| it.kind == Kind::Image)).cloned() {
@@ -949,6 +999,70 @@ pub fn run() {
             }),
             ("settings-extension", |s| s.modal = Some(Modal::Settings { tab: tab::EXTENSION })),
             ("settings-agents", |s| s.modal = Some(Modal::Settings { tab: tab::AGENTS })),
+            ("settings-ai", |s| {
+                scene_ai_status(s);
+                s.modal = Some(Modal::Settings { tab: tab::AI });
+            }),
+            ("settings-ai-chosen", |s| {
+                scene_ai_status(s);
+                s.settings.ai.provider = "claude-code".into();
+                s.settings.ai.models.insert("claude-code".into(), "haiku".into());
+                actions::ai_load_fields(s);
+                s.ai.trial = Trial::Done {
+                    name: "3D CD Case Layout Modes".into(),
+                    s: crate::ai::Suggestion {
+                        title: "CD case layout switcher".into(),
+                        description: "A dark interface with a soft blue glow and a pill toolbar that switches a 3D CD case between four layouts: skewed, wave, shelf and arc.".into(),
+                        tags: vec!["ui".into(), "3d".into(), "dark mode".into(), "segmented control".into(), "motion".into()],
+                    },
+                    secs: 2.7,
+                };
+                s.modal = Some(Modal::Settings { tab: tab::AI });
+            }),
+            ("settings-ai-key", |s| {
+                scene_ai_status(s);
+                s.settings.ai.provider = "anthropic".into();
+                actions::ai_load_fields(s);
+                s.modal = Some(Modal::Settings { tab: tab::AI });
+            }),
+            ("settings-ai-local", |s| {
+                scene_ai_status(s);
+                s.settings.ai.provider = "local".into();
+                actions::ai_load_fields(s);
+                s.ai.trial = Trial::Failed("Nothing answered at http://localhost:11434/v1. Is Ollama or LM Studio running?".into());
+                s.modal = Some(Modal::Settings { tab: tab::AI });
+            }),
+            // The real thing: KEPT_AI_PROVIDER (and KEPT_AI_MODEL) describe and tag the newest
+            // pictures (KEPT_AI_COUNT of them, default 1), then the first is shown selected.
+            ("ai-live", |s| {
+                let provider = std::env::var("KEPT_AI_PROVIDER").unwrap_or_else(|_| "claude-code".into());
+                let model = std::env::var("KEPT_AI_MODEL").unwrap_or_default();
+                let n = std::env::var("KEPT_AI_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize);
+                s.settings.ai.provider = provider.clone();
+                s.settings.ai.models.insert(provider, model);
+                s.save_settings();
+                let ids: Vec<String> = {
+                    let lib = s.store.lock();
+                    let mut v: Vec<&crate::model::Item> = lib.data.items.iter().filter(|it| it.is_live() && it.thumb.is_some()).collect();
+                    v.sort_by_key(|it| std::cmp::Reverse(it.added));
+                    v.into_iter().take(n).map(|it| it.id.clone()).collect()
+                };
+                let start = std::time::Instant::now();
+                let err = crate::ai::describe_now(&s.store, ids.clone());
+                eprintln!("ai-live: {} item(s) in {:.1} s{}", ids.len(), start.elapsed().as_secs_f32(), err.map(|e| format!(", error: {e}")).unwrap_or_default());
+                {
+                    let lib = s.store.lock();
+                    for id in &ids {
+                        if let Some(it) = lib.get(id) {
+                            eprintln!("  {} | {} | {} | {:?} | {}", it.id, it.name, it.description, it.tags, it.ai_by);
+                        }
+                    }
+                }
+                if let Some(id) = ids.first() {
+                    s.select_only(id);
+                    s.load_inspector();
+                }
+            }),
             ("smart", |s| actions::open_smart_editor(s, None)),
             ("addlink", |s| actions::open_add_link(s)),
             ("multi", |s| {

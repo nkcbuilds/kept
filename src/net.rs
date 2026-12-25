@@ -8,10 +8,15 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn agent() -> ureq::Agent {
+    // No limit on the whole transfer (a video can take minutes), only on silence.
+    agent_with(Duration::from_secs(45))
+}
+
+/// An agent that waits up to `read` for the other end to say something (a model thinking).
+pub(crate) fn agent_with(read: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        // No limit on the whole transfer (a video can take minutes), only on silence.
-        .timeout_read(Duration::from_secs(45))
+        .timeout_read(read)
         .timeout_write(Duration::from_secs(45))
         .resolver(ipv4_first)
         .user_agent(UA)

@@ -35,14 +35,14 @@
     host = null;
   }
   window.__keptTeardown = teardown;
-  const { ICON, tile } = globalThis.KEPT_UI;
+  const { ICON, tile, setHTML } = globalThis.KEPT_UI;
   const R = globalThis.KEPT_RESOLVE;
 
   const send = (msg) => chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, error: String(e.message || e) }));
   const h = (tag, cls, html) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
-    if (html != null) e.innerHTML = html;
+    if (html != null) setHTML(e, html);
     return e;
   };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -116,12 +116,12 @@
     const t = toast.querySelector('.thumb');
     t.className = 'thumb';
     t.style.backgroundImage = '';
-    t.innerHTML = '';
+    setHTML(t, '');
     if (thumb && state === 'ok') t.style.backgroundImage = `url("${thumb.replace(/"/g, '%22')}")`;
     else {
       t.classList.add(state);
-      if (state === 'ok') t.innerHTML = ICON.check;
-      if (state === 'err') t.innerHTML = ICON.alert;
+      if (state === 'ok') setHTML(t, ICON.check);
+      if (state === 'err') setHTML(t, ICON.alert);
     }
     toast.querySelector('.check').hidden = !(thumb && state === 'ok');
     toast.querySelector('.title').textContent = title;
@@ -222,9 +222,9 @@
     const main = el.querySelector('.main');
     // Every video saves as a video now: a file directly, or through yt-dlp from its page.
     const what = current && current.kind === 'video' ? ' video' : '';
-    if (state === 'busy') main.innerHTML = `${spinner()}<span>Saving</span>`;
-    else if (state === 'done') main.innerHTML = `${ICON.check}<span>Saved</span>`;
-    else main.innerHTML = `${ICON.save}<span>Save${what}</span>`;
+    if (state === 'busy') setHTML(main, `${spinner()}<span>Saving</span>`);
+    else if (state === 'done') setHTML(main, `${ICON.check}<span>Saved</span>`);
+    else setHTML(main, `${ICON.save}<span>Save${what}</span>`);
     main.title = current ? `Save to Kept · ${R.label(current)}` : 'Save to Kept';
   }
   const spinner = () =>
@@ -581,7 +581,7 @@
     let folder = '';
     panel = h('div', 'scrim');
     const sheet = h('div', 'sheet');
-    sheet.innerHTML = `
+    setHTML(sheet, `
       <div class="sheet-head">
         <span class="t">Save images and videos</span><span class="c"></span>
         <div class="seg">${[0, 160, 400, 800].map((v) => `<button data-min="${v}">${v ? `${v}px+` : 'All'}</button>`).join('')}</div>
@@ -594,7 +594,7 @@
         <span class="status"></span>
         <button class="pick"></button>
         <button class="primary go" disabled>Save</button>
-      </div>`;
+      </div>`);
     panel.appendChild(sheet);
     ui().appendChild(panel);
     const $ = (s) => sheet.querySelector(s);
@@ -606,7 +606,7 @@
 
     const showPick = () => {
       const i = list.findIndex((f) => f.id === folder);
-      pickBtn.innerHTML = i < 0 ? `<span class="inbox-tile">${ICON.inbox}</span><span class="name">Inbox</span>${ICON.chevron}` : `${tile(list[i], i)}<span class="name">${esc(list[i].name)}</span>${ICON.chevron}`;
+      setHTML(pickBtn, i < 0 ? `<span class="inbox-tile">${ICON.inbox}</span><span class="name">Inbox</span>${ICON.chevron}` : `${tile(list[i], i)}<span class="name">${esc(list[i].name)}</span>${ICON.chevron}`);
     };
     showPick();
     pickBtn.onclick = (e) => {
@@ -819,7 +819,7 @@
       box.classList.toggle('media', picker.target.kind !== 'element');
       const what = picker.target.kind === 'element' ? `Screenshot · ${Math.round(r.width)} × ${Math.round(r.height)}` : R.label(picker.target);
       const name = el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '');
-      tag.innerHTML = `<b>${esc(what)}</b><span>${esc(name)}</span>`;
+      setHTML(tag, `<b>${esc(what)}</b><span>${esc(name)}</span>`);
       tag.style.display = 'flex';
       const below = r.bottom + 34 < innerHeight;
       tag.style.left = `${Math.max(8, Math.min(r.left, innerWidth - tag.offsetWidth - 8))}px`;

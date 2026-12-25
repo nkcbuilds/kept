@@ -12,6 +12,7 @@
 // hands it pipes for stdin and stdout.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod filter;
 mod import;
 mod install;
@@ -23,6 +24,8 @@ mod net;
 mod ops;
 mod plugins;
 mod psdread;
+#[allow(unsafe_code)]
+mod secret;
 mod upgrade;
 mod tools;
 mod server;
@@ -49,6 +52,16 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("mcp") => mcp::run(),
         Some("serve") => serve(),
+        Some("pack-extension") => {
+            let out = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("dist"));
+            match install::pack_extensions(&out) {
+                Ok(zips) => zips.iter().for_each(|z| println!("{}", z.display())),
+                Err(e) => {
+                    eprintln!("Couldn't pack the extension: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("--version" | "-V") => println!("kept {}", env!("CARGO_PKG_VERSION")),
         Some("install") => match install::install() {
             Ok(exe) => {
@@ -225,6 +238,7 @@ fn capture_cli(what: &str) {
 
 /// Headless mode: the local API and media workers, no window. Stops on Ctrl+C.
 fn serve() {
+    ai::configure(&settings::Settings::load().ai);
     let store = ui::open_store();
     store.start_saver();
     media::start(&store);
