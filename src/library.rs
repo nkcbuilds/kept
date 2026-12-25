@@ -1,6 +1,10 @@
-//! The library on disk: a folder holding `library.json`, `files/` (the originals) and
-//! `thumbs/` (generated previews). One `Store` is shared by the UI, the local API and the media
-//! worker; every change marks it dirty and a saver thread writes it atomically.
+//! The library on disk: a folder holding `library.json` (its name, collections and smart
+//! folders), `items/` (one small JSON file per item), `files/` (the originals) and `thumbs/`
+//! (generated previews). One file per item is what lets a library live in Dropbox, OneDrive or
+//! iCloud: an edit rewrites only that item's file, so two computers rarely touch the same file,
+//! and a conflicted copy a sync service leaves is merged (the newer edit wins). One `Store` is
+//! shared by the UI, the local API and the media worker; every change marks it dirty and a
+//! saver thread writes the files that changed, each atomically.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +17,84 @@ use serde_json::{Value, json};
 use crate::model::*;
 
 pub const LIBRARY_FILE: &str = "library.json";
+/// One `<id>.json` per item.
+pub const ITEMS_DIR: &str = "items";
+
+/// The library-level part of `library.json` (everything but the items).
+fn head_json(d: &LibraryData) -> Value {
+    json!({ "version": d.version, "name": d.name, "created": d.created, "folders": d.folders, "smart_folders": d.smart_folders })
+}
+
+/// An item's file contents and their hash, to tell what changed since the last save.
+fn item_bytes(it: &Item) -> (Vec<u8>, u64) {
+    let b = serde_json::to_vec_pretty(it).unwrap_or_default();
+    let h = xxhash_rust::xxh3::xxh3_64(&b);
+    (b, h)
+}
+
+/// Read every item file, merging the conflicted copies sync services leave (`id (1).json`,
+/// `id (conflicted copy).json`, `id-PCNAME.json`): the most recently modified version of an item
+/// wins, and the other files move to `items/.conflicts`, never deleted. Returns the items and
+/// the ids whose own `<id>.json` needs writing (it lost, or was missing).
+fn read_items(dir: &Path) -> (Vec<Item>, Vec<String>) {
+    let mut best: HashMap<String, (Item, PathBuf)> = HashMap::new();
+    let mut extra: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let Ok(it) = serde_json::from_slice::<Item>(&bytes) else {
+            eprintln!("kept: skipping unreadable {}", p.display());
+            continue;
+        };
+        if it.id.is_empty() {
+            continue;
+        }
+        match best.get(&it.id) {
+            Some((cur, cur_path)) => {
+                let canonical = |q: &Path| q.file_stem().is_some_and(|s| s == it.id.as_str());
+                let newer = it.modified > cur.modified || (it.modified == cur.modified && canonical(&p) && !canonical(cur_path));
+                if newer {
+                    extra.push(cur_path.clone());
+                    best.insert(it.id.clone(), (it, p));
+                } else {
+                    extra.push(p);
+                }
+            }
+            None => {
+                best.insert(it.id.clone(), (it, p));
+            }
+        }
+    }
+    let mut rewrite = Vec::new();
+    if !extra.is_empty() {
+        let keep = dir.join(".conflicts");
+        let _ = std::fs::create_dir_all(&keep);
+        for p in extra {
+            if let Some(name) = p.file_name() {
+                let _ = std::fs::rename(&p, keep.join(name));
+            }
+        }
+    }
+    let mut items: Vec<Item> = Vec::with_capacity(best.len());
+    for (id, (it, p)) in best {
+        // The winner came from a copy (or a misnamed file): its contents go to <id>.json, and
+        // the copy is kept aside with the rest.
+        if p.file_stem().is_none_or(|s| s != id.as_str()) {
+            rewrite.push(id);
+            let keep = dir.join(".conflicts");
+            let _ = std::fs::create_dir_all(&keep);
+            let _ = std::fs::rename(&p, keep.join(p.file_name().unwrap_or_default()));
+        }
+        items.push(it);
+    }
+    // A stable order for the grid's ties: when each was added.
+    items.sort_by(|a, b| a.added.cmp(&b.added).then_with(|| a.id.cmp(&b.id)));
+    (items, rewrite)
+}
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -220,13 +302,44 @@ impl Library {
                 .map(|n| n.to_string_lossy().trim_end_matches(".library").to_string())
                 .unwrap_or_else(|| "My Library".into());
         }
-        lib.data.version = 2;
+        // Items: one file each in items/. A library from before that keeps them all inside
+        // library.json; they move out once (after a backup copy), and library.json keeps the rest.
+        let dir = root.join(ITEMS_DIR);
+        let legacy = std::mem::take(&mut lib.data.items);
+        let (mut items, rewrite) = read_items(&dir);
+        let mut to_write: Vec<String> = rewrite;
+        if !legacy.is_empty() {
+            let _ = std::fs::copy(&path, root.join("library.v2-backup.json"));
+            let have: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+            for it in legacy {
+                if !have.contains(&it.id) {
+                    to_write.push(it.id.clone());
+                    items.push(it);
+                }
+            }
+        }
+        lib.data.items = items;
+        let upgrade = lib.data.version < 3;
+        lib.data.version = 3;
         if fresh {
             lib.data.created = now_ms();
             lib.seed();
-            lib.save()?;
         }
         lib.reindex();
+        if fresh || upgrade || !to_write.is_empty() {
+            std::fs::create_dir_all(&dir)?;
+            for id in &to_write {
+                if let Some(it) = lib.get(id) {
+                    write_atomic(&dir.join(format!("{id}.json")), &item_bytes(it).0)?;
+                }
+            }
+            if fresh {
+                lib.save()?;
+            } else {
+                // Only once every item is in its own file does library.json drop them.
+                write_atomic(&path, &serde_json::to_vec_pretty(&head_json(&lib.data)).map_err(std::io::Error::other)?)?;
+            }
+        }
         Ok(lib)
     }
 
@@ -320,9 +433,14 @@ impl Library {
         self.rev = next_rev();
     }
 
+    /// Write the whole library: library.json and every item's file.
     pub fn save(&self) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(&self.data).map_err(std::io::Error::other)?;
-        write_atomic(&self.root.join(LIBRARY_FILE), &bytes)
+        let dir = self.root.join(ITEMS_DIR);
+        std::fs::create_dir_all(&dir)?;
+        for it in &self.data.items {
+            write_atomic(&dir.join(format!("{}.json", it.id)), &item_bytes(it).0)?;
+        }
+        write_atomic(&self.root.join(LIBRARY_FILE), &serde_json::to_vec_pretty(&head_json(&self.data)).map_err(std::io::Error::other)?)
     }
 
     pub fn get(&self, id: &str) -> Option<&Item> {
@@ -779,6 +897,7 @@ impl Library {
             "size": it.size,
             "duration": it.duration,
             "pages": it.pages,
+            "text": it.ocr.as_deref().unwrap_or(""),
             "comments": it.annotations.iter().map(|a| json!({"id": a.id, "text": a.text, "x": a.x, "y": a.y, "w": a.w, "h": a.h, "added": a.added})).collect::<Vec<_>>(),
             "palette": it.palette.iter().map(|s| s.hex.clone()).collect::<Vec<_>>(),
             "file": self.file_path(it).map(|p| p.to_string_lossy().to_string()),
@@ -1058,6 +1177,9 @@ pub struct StoreInner {
     /// Incremented whenever media workers restart (e.g. switching libraries) so stale
     /// background workers and hash-backfill threads exit immediately.
     generation: AtomicU64,
+    /// What's on disk: each item file's hash and library.json's, so a save writes only what
+    /// changed (and removes the files of items that are gone).
+    written: Mutex<(u64, HashMap<String, u64>)>,
     /// Downloads running in the background (videos through yt-dlp), for the window to show.
     jobs: Mutex<Vec<Job>>,
     next_job: AtomicU64,
@@ -1078,7 +1200,13 @@ pub struct Store(Arc<StoreInner>);
 
 impl Store {
     pub fn new(lib: Library) -> Store {
+        // What Library::open left on disk, as this build writes it.
+        let written = {
+            let head = xxhash_rust::xxh3::xxh3_64(&serde_json::to_vec_pretty(&head_json(&lib.data)).unwrap_or_default());
+            (head, lib.data.items.iter().map(|it| (it.id.clone(), item_bytes(it).1)).collect())
+        };
         Store(Arc::new(StoreInner {
+            written: Mutex::new(written),
             lib: Mutex::new(lib),
             dirty: AtomicBool::new(false),
             notify: Mutex::new(None),
@@ -1307,48 +1435,49 @@ impl Store {
         }
     }
 
-    /// Stream `library.json` directly into a buffered `.tmp` file and atomically rename it,
-    /// avoiding a 60+ MB in-memory `Vec<u8>` spike on large libraries. Items are written in
-    /// chunks, releasing the lock in between so the window never stalls while saving.
+    /// Write what changed since the last save: library.json if collections or the name
+    /// changed, the file of each item that changed, and remove the files of items that are gone.
+    /// Items are compared in chunks, releasing the lock in between so the window never stalls.
     fn write_streaming(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let (head, ids, path) = {
+        let (root, head_bytes, ids) = {
             let lib = self.lock();
-            let head = json!({
-                "version": lib.data.version,
-                "name": lib.data.name,
-                "created": lib.data.created,
-                "folders": lib.data.folders,
-                "smart_folders": lib.data.smart_folders,
-            });
-            let ids: Vec<String> = lib.data.items.iter().map(|i| i.id.clone()).collect();
-            (head, ids, lib.root.join(LIBRARY_FILE))
+            let head = serde_json::to_vec_pretty(&head_json(&lib.data)).map_err(std::io::Error::other)?;
+            (lib.root.clone(), head, lib.data.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>())
         };
-        let tmp = path.with_extension("json.tmp");
-        {
-            let file = std::fs::File::create(&tmp)?;
-            let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
-            let mut head_bytes = serde_json::to_vec(&head).map_err(std::io::Error::other)?;
-            head_bytes.pop(); // the closing brace
-            out.write_all(&head_bytes)?;
-            out.write_all(br#","items":["#)?;
-            let mut first = true;
-            for chunk in ids.chunks(4000) {
+        let dir = root.join(ITEMS_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let mut written = self.0.written.lock().unwrap_or_else(|e| e.into_inner());
+        let head_hash = xxhash_rust::xxh3::xxh3_64(&head_bytes);
+        if head_hash != written.0 {
+            write_atomic(&root.join(LIBRARY_FILE), &head_bytes)?;
+            written.0 = head_hash;
+        }
+        let mut changed: Vec<(String, Vec<u8>, u64)> = Vec::new();
+        for chunk in ids.chunks(2000) {
+            {
                 let lib = self.lock();
                 for id in chunk {
                     if let Some(it) = lib.get(id) {
-                        if !first {
-                            out.write_all(b",")?;
+                        let (bytes, h) = item_bytes(it);
+                        if written.1.get(id) != Some(&h) {
+                            changed.push((id.clone(), bytes, h));
                         }
-                        first = false;
-                        serde_json::to_writer(&mut out, it).map_err(std::io::Error::other)?;
                     }
                 }
             }
-            out.write_all(b"]}")?;
-            out.flush()?;
+            // The files are written with the library unlocked.
+            for (id, bytes, h) in changed.drain(..) {
+                write_atomic(&dir.join(format!("{id}.json")), &bytes)?;
+                written.1.insert(id, h);
+            }
         }
-        std::fs::rename(&tmp, &path)
+        let live: std::collections::HashSet<&String> = ids.iter().collect();
+        let gone: Vec<String> = written.1.keys().filter(|k| !live.contains(k)).cloned().collect();
+        for id in gone {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+            written.1.remove(&id);
+        }
+        Ok(())
     }
 
     /// Save every half second while there are changes.
@@ -1376,3 +1505,84 @@ impl Store {
 }
 
 const WELCOME: &str = "# Welcome to Kept\n\nKept is your visual library: screenshots, websites, motion, references and notes.\n\n- **Drop** files or folders anywhere in the window, or **paste** (Ctrl+V) images, files and links.\n- Save from the browser with the **Kept extension**: hover an image and press Save, drag images to the dock, Alt+right-click, or capture an area, the visible page or the full page.\n- Organise with **folders** (an item can be in many), **tags**, **ratings** and **smart folders**.\n- Press **Space** for Quick Look, **Ctrl+F** to search and **F** for the filter bar.\n- Every item has a short **description for agents**. Agents reach your library through the local API (http://127.0.0.1:47821/api) or the MCP server (`kept.exe mcp`).\n";
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kept-test-{name}-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn item(id: &str, name: &str, modified: i64) -> Item {
+        Item { id: id.into(), name: name.into(), modified, added: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn moves_an_old_library_into_item_files() {
+        let root = temp("migrate");
+        let old = LibraryData { version: 2, name: "Old".into(), items: vec![item("A1", "first", 5), item("B2", "second", 6)], ..Default::default() };
+        std::fs::write(root.join(LIBRARY_FILE), serde_json::to_vec(&old).unwrap()).unwrap();
+        let lib = Library::open(&root).unwrap();
+        assert_eq!(lib.data.items.len(), 2);
+        assert!(root.join(ITEMS_DIR).join("A1.json").is_file());
+        assert!(root.join(ITEMS_DIR).join("B2.json").is_file());
+        assert!(root.join("library.v2-backup.json").is_file());
+        let head: Value = serde_json::from_slice(&std::fs::read(root.join(LIBRARY_FILE)).unwrap()).unwrap();
+        assert!(head.get("items").is_none(), "library.json keeps no items");
+        assert_eq!(head["version"], 3);
+        // Opening again reads the item files.
+        let again = Library::open(&root).unwrap();
+        assert_eq!(again.get("B2").map(|i| i.name.as_str()), Some("second"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newer_conflicted_copy_wins_and_is_kept_aside() {
+        let root = temp("conflict");
+        Library::open(&root).unwrap();
+        let dir = root.join(ITEMS_DIR);
+        std::fs::write(dir.join("C3.json"), serde_json::to_vec(&item("C3", "mine", 10)).unwrap()).unwrap();
+        std::fs::write(dir.join("C3 (conflicted copy 2026-12-25).json"), serde_json::to_vec(&item("C3", "theirs, newer", 20)).unwrap()).unwrap();
+        let lib = Library::open(&root).unwrap();
+        assert_eq!(lib.get("C3").map(|i| i.name.as_str()), Some("theirs, newer"));
+        let on_disk: Item = serde_json::from_slice(&std::fs::read(dir.join("C3.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.name, "theirs, newer", "the winner is written to C3.json");
+        assert!(dir.join(".conflicts").read_dir().unwrap().count() >= 1, "the other version is kept, not deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_only_what_changed() {
+        let root = temp("save");
+        let lib = Library::open(&root).unwrap();
+        let store = Store::new(lib);
+        let id = store.edit(|lib| lib.add_note("hello", &AddOpts::default()));
+        store.save_now();
+        let dir = root.join(ITEMS_DIR);
+        let f = dir.join(format!("{id}.json"));
+        assert!(f.is_file());
+        let head_before = std::fs::metadata(root.join(LIBRARY_FILE)).unwrap().modified().unwrap();
+        let other = store.edit(|lib| lib.add_note("other", &AddOpts::default()));
+        store.save_now();
+        let first_mtime = std::fs::metadata(&f).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        store.edit(|lib| {
+            lib.get_mut(&other).unwrap().name = "renamed".into();
+        });
+        store.save_now();
+        assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), first_mtime, "an untouched item isn't rewritten");
+        assert_eq!(std::fs::metadata(root.join(LIBRARY_FILE)).unwrap().modified().unwrap(), head_before, "library.json isn't rewritten for an item");
+        let renamed: Item = serde_json::from_slice(&std::fs::read(dir.join(format!("{other}.json"))).unwrap()).unwrap();
+        assert_eq!(renamed.name, "renamed");
+        // Gone from the library, gone from disk.
+        store.edit(|lib| {
+            lib.data.items.retain(|i| i.id != other);
+            lib.reindex();
+        });
+        store.save_now();
+        assert!(!dir.join(format!("{other}.json")).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

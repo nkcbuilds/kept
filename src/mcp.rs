@@ -16,7 +16,15 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::library::{LIBRARY_FILE, Library, Store};
+use crate::library::{ITEMS_DIR, LIBRARY_FILE, Library, Store};
+
+/// When the library last changed on disk: library.json, or the items folder (whose own time
+/// moves whenever an item's file is written, added or removed).
+fn library_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    let a = std::fs::metadata(path.join(LIBRARY_FILE)).and_then(|m| m.modified()).ok();
+    let b = std::fs::metadata(path.join(ITEMS_DIR)).and_then(|m| m.modified()).ok();
+    a.max(b)
+}
 use crate::server::{self, Req};
 use crate::settings::Settings;
 
@@ -95,7 +103,7 @@ impl Backend {
 
     fn ensure_local(&mut self) -> Result<&Store, String> {
         let path = Settings::load().library_path();
-        let mtime = std::fs::metadata(path.join(LIBRARY_FILE)).and_then(|m| m.modified()).ok();
+        let mtime = library_mtime(&path);
         let reuse = self
             .local
             .as_ref()
@@ -133,7 +141,7 @@ impl Backend {
         store.save_now();
         // Record the mtime we just wrote so the next offline call doesn't re-parse needlessly.
         if let Some((lib_path, _, mt)) = &mut self.local {
-            *mt = std::fs::metadata(lib_path.join(LIBRARY_FILE)).and_then(|m| m.modified()).ok();
+            *mt = library_mtime(&lib_path);
         }
         r
     }

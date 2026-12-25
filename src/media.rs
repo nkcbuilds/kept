@@ -28,6 +28,8 @@ fn publish(store: &Store) {
 
 pub fn start(store: &Store) {
     let epoch = store.bump_generation();
+    #[cfg(windows)]
+    start_ocr(store, epoch);
     let (tx, rx) = mpsc::channel::<String>();
     store.set_media_queue(tx);
     let (ptx, prx) = mpsc::channel::<()>();
@@ -689,6 +691,60 @@ fn svg_size(svg: &str) -> Option<(u32, u32)> {
     let vb = attr("viewBox")?;
     let v: Vec<f32> = vb.split([' ', ',']).filter_map(|p| p.parse().ok()).collect();
     (v.len() == 4).then(|| (v[2].max(1.0) as u32, v[3].max(1.0) as u32))
+}
+
+/// Read the text in pictures that haven't been read yet, one at a time on a thread of its own
+/// (so imports never wait for it), newest first. Stops when the library changes.
+#[cfg(windows)]
+fn start_ocr(store: &Store, epoch: u64) {
+    let store = store.clone();
+    std::thread::Builder::new()
+        .name("kept-ocr".into())
+        .spawn(move || {
+            crate::winmedia::com();
+            if !crate::winocr::available() {
+                return; // no OCR language in this Windows profile
+            }
+            loop {
+                if store.generation() != epoch {
+                    return;
+                }
+                // The next few pictures that are ready (previewed) and not read yet.
+                let batch: Vec<(String, PathBuf)> = {
+                    let lib = store.lock();
+                    let mut v: Vec<(i64, String, PathBuf)> = lib
+                        .data
+                        .items
+                        .iter()
+                        .filter(|it| it.kind == Kind::Image && it.ocr.is_none() && it.deleted.is_none() && it.thumb.is_some() && it.ext != "svg")
+                        .filter_map(|it| {
+                            let src = it.preview.as_deref().map(|p| lib.abs(p)).or_else(|| lib.file_path(it).filter(|_| crate::library::draws_natively(&it.ext)))?;
+                            Some((it.added, it.id.clone(), src))
+                        })
+                        .collect();
+                    v.sort_by_key(|(added, ..)| std::cmp::Reverse(*added));
+                    v.into_iter().take(24).map(|(_, id, p)| (id, p)).collect()
+                };
+                if batch.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
+                for (id, src) in batch {
+                    if store.generation() != epoch {
+                        return;
+                    }
+                    let text = image::open(&src).ok().and_then(|img| crate::winocr::recognize(&img)).unwrap_or_default();
+                    store.edit(|lib| {
+                        if let Some(it) = lib.get_mut(&id) {
+                            it.ocr = Some(text);
+                        }
+                    });
+                    // Leave the machine to the user between pictures.
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+        })
+        .ok();
 }
 
 pub fn ffmpeg() -> Option<PathBuf> {

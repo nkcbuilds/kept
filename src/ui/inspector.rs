@@ -319,6 +319,37 @@ fn single(s: &State, it: &Item) -> El {
             Field::Note,
         ),
     ));
+    // The text Windows read in the picture: searchable, and here to read and copy.
+    if let Some(text_) = it.ocr.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let copy = text_.to_string();
+        c = c.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(section_label("Text in picture"))
+                        .child(el().grow(1.0))
+                        .child(icon_btn("ocr-copy", &ic::COPY, "Copy the text", false, move |s: &mut State, tx: &mut Tx| {
+                            tx.copy(copy.clone());
+                            s.toast("Copied the text", tx);
+                        })),
+                )
+                .child(
+                    col()
+                        .key("ocr-text")
+                        .w_full()
+                        .max_h(150.0)
+                        .padding(10.0)
+                        .radius(8.0)
+                        .fill(th::field())
+                        .child(text(text_.to_string()).font(th::SMALL.lh(18.0)).color(th::text()).wrap().selectable(true))
+                        .scroll(rune::ScrollSpec::default()),
+                ),
+        );
+    }
     let has_url = !it.url.is_empty();
     let open_url = it.url.clone();
     c = c.child(block(

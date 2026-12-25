@@ -1022,7 +1022,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .w_full()
                 .gap(14.0)
                 .child(labeled("Current library", code_block("lib-path", path.clone())))
-                .child(text(format!("\u{201c}{name}\u{201d} keeps originals in files\\, previews in thumbs\\ and everything else in library.json, which agents can read directly.")).font(th::SMALL).color(th::muted()).wrap())
+                .child(text(format!("\u{201c}{name}\u{201d} keeps originals in files\\, previews in thumbs\\, one small file per item in items\\ (safe to sync with Dropbox or OneDrive) and its collections in library.json. Agents can read them directly.")).font(th::SMALL).color(th::muted()).wrap())
                 .child(
                     row()
                         .gap(8.0)

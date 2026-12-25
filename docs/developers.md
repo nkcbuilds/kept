@@ -129,8 +129,21 @@ accepts local tools and browser extensions, never ordinary web pages.
 | `KEPT_DEBUG` | log global shortcut registration and captures |
 | `KEPT_UPDATE_FEED` | a release feed in GitHub's format, to test updates |
 
-A library is plain files: `files\`, `thumbs\` and `library.json`. The default is
+A library is plain files, and safe to keep in Dropbox, OneDrive or iCloud Drive. The default is
 `Documents\Kept Library`.
+
+| Path | What's in it |
+| --- | --- |
+| `library.json` | the library's name, collections and smart folders |
+| `items\<id>.json` | one item each: name, tags, notes, rating, the text read from the picture (`ocr`) and the rest |
+| `files\` | the originals |
+| `thumbs\` | thumbnails and previews (Kept rebuilds them) |
+
+Kept rewrites only the item files that changed, so two computers syncing the folder rarely
+touch the same file. When a sync service leaves a conflicted copy (`<id> (1).json`), Kept keeps
+the version edited most recently and moves the other to `items\.conflicts\`. Libraries from
+before 0.3.9 kept every item inside `library.json`; they move into `items\` the first time they
+open, after a copy is saved as `library.v2-backup.json`.
 
 ## Releases
 

@@ -471,6 +471,7 @@ impl CompiledQuery {
                 || (!it.site.is_empty() && ci_contains(&it.site, w))
                 || (!it.ext.is_empty() && ci_contains(&it.ext, w))
                 || (!it.content.is_empty() && ci_contains(&it.content, w))
+                || it.ocr.as_deref().is_some_and(|t| !t.is_empty() && ci_contains(t, w))
         };
         self.terms.iter().all(|term| match term {
             Term::Kind(k, want) => (it.kind == *k) == *want,

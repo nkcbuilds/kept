@@ -150,6 +150,10 @@ pub struct Item {
     /// Comments pinned to areas of the picture.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Annotation>,
+    /// The text in the picture, read by Windows' OCR (a line per line); `None` until it's been
+    /// read, empty when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
 }
 
 /// A comment on an area of an item's picture. The rectangle is in fractions of the picture's
