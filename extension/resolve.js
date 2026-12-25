@@ -138,7 +138,9 @@
       for (const [, s] of scores) best = Math.max(best, s);
       if (best < 3) continue; // the host plus two folders at least
       const group = scores.filter(([, s]) => s === best);
-      const distinct = group.length < scores.length || scores.length === 1;
+      // Either the folder is this item's own (other videos on the page live elsewhere), or
+      // the hint sits in it with a handful of siblings: one item's renditions.
+      const distinct = group.length < scores.length || scores.length === 1 || (best === h.dir.length && group.length <= 6);
       if (distinct && group.length <= 12) for (const [u] of group) out.add(u);
     }
     return out;
@@ -349,7 +351,8 @@
     const own = el && (el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('aria-label'));
     if (own) return own.slice(0, 160);
     const card = el && cardOf(el);
-    const named = card && (card.getAttribute('aria-label') || card.getAttribute('title') || (card.querySelector('h1,h2,h3,h4,figcaption,[class*="title"]') || {}).textContent);
+    const labelled = card && card.querySelector('a[aria-label], [role="link"][aria-label]');
+    const named = card && (card.getAttribute('aria-label') || card.getAttribute('title') || (labelled && labelled.getAttribute('aria-label')) || (card.querySelector('h1,h2,h3,h4,figcaption,[class*="title"]') || {}).textContent);
     return ((named || document.title || '').trim().replace(/^View post:\s*/i, '')).slice(0, 160);
   }
   function viewRect(el) {

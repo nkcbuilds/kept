@@ -1,0 +1,23 @@
+# Send the extension to the Chrome Web Store without a new app release: Actions > Publish the
+# extension > Run workflow. Bump the version in extension/manifest.json first.
+name: Publish the extension
+
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip and publish
+        shell: pwsh
+        env:
+          CWS_SERVICE_ACCOUNT: ${{ secrets.CWS_SERVICE_ACCOUNT }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+        run: |
+          $v = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          Compress-Archive -Path extension/* -DestinationPath "Kept-extension-$v.zip"
+          ./store/publish.ps1 -Zip "Kept-extension-$v.zip"

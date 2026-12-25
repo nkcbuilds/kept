@@ -1,6 +1,8 @@
 # Push a tag like v0.3.1 (matching Cargo.toml's version) and this builds Kept on Windows, runs
 # the tests, packages it with package.ps1 and publishes a GitHub release with Kept-Setup.exe
 # (what people download), the app zip (what Kept's updater downloads) and the extension zip. The tag's message becomes the notes.
+# When extension/ changed since the last tag, the extension also goes to the Chrome Web Store
+# (once its secrets are set; see store/README.md).
 name: Release
 
 on:
@@ -45,3 +47,22 @@ jobs:
           git tag -l --format='%(contents)' $tag | Out-File -Encoding utf8 notes.md
           if (-not (Get-Content notes.md -Raw).Trim()) { "Kept $v" | Out-File -Encoding utf8 notes.md }
           gh release create $tag "dist/Kept-Setup.exe" "dist/Kept-$v-windows-x64.zip" "dist/Kept-extension-$v.zip" --title "Kept $v" --notes-file notes.md
+
+      - name: Send the extension to the Chrome Web Store
+        shell: pwsh
+        env:
+          CWS_SERVICE_ACCOUNT: ${{ secrets.CWS_SERVICE_ACCOUNT }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+        run: |
+          if (-not $env:CWS_SERVICE_ACCOUNT) { Write-Host "No Chrome Web Store secrets yet; skipping."; exit 0 }
+          $tag = "${{ github.ref_name }}"
+          $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
+          if ($prev) {
+            git diff --quiet $prev HEAD -- extension
+            if ($LASTEXITCODE -eq 0) { Write-Host "The extension hasn't changed since $prev; nothing to publish."; exit 0 }
+            $old = (git show "${prev}:extension/manifest.json" | ConvertFrom-Json).version
+            $new = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+            if ($old -eq $new) { throw "extension/ changed since $prev but its manifest version is still $new. Bump it in extension/manifest.json." }
+          }
+          ./store/publish.ps1 -Zip "dist/Kept-extension-${{ steps.version.outputs.version }}.zip"

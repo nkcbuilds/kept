@@ -131,7 +131,10 @@
   let capEl = null;
   function captureElement(el, folder) {
     capEl = el;
-    return send({ type: 'element-capture', title: R.titleOf(el), folder });
+    // Named by the element's own label or its one heading; a column of many cards is just the page.
+    const heads = el.querySelectorAll('h1, h2, h3, h4');
+    const own = el.getAttribute('aria-label') || el.getAttribute('title') || (heads.length === 1 ? heads[0].textContent : '');
+    return send({ type: 'element-capture', title: (own || document.title || '').trim().slice(0, 160), folder });
   }
 
   // ---------- last right-clicked element; Alt+right-click saves at once ----------

@@ -149,3 +149,8 @@ The workflow tests, packages and publishes `Kept-Setup.exe` (what people downloa
 `Kept-Setup.exe` is kept.exe under another name. kept.exe carries the extension and plugins
 inside it, and when it is opened as `Kept-Setup.exe` it installs itself into
 `%LOCALAPPDATA%\Programs\Kept` and starts the installed copy.
+
+## Chrome Web Store
+
+The store listing, images and the publishing steps are in [`store/`](../store/README.md). Once the
+store secrets are set, a release that changes `extension/` submits it to the store automatically.
