@@ -61,6 +61,19 @@ pub fn open_quick(s: &mut State, id: &str) {
     if !s.selection.iter().any(|x| x == id) {
         s.select_only(id);
     }
+    // Once a picture has been open a moment (not while flicking past with the arrows), start
+    // loading its original, so the first zoom is sharp at once instead of decoding mid-gesture.
+    if let Some(h) = s.handle.clone() {
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            h.update(move |s: &mut State, _| {
+                if let Some(q) = s.quick.as_ref().filter(|q| q.id == id) {
+                    q.sharp.set(true);
+                }
+            });
+        });
+    }
 }
 
 /// Quick Look is showing a picture that can zoom (not while pinning comments).
@@ -182,12 +195,15 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        // The next picture replaces this one at once: a cross-fade ghosts the two together.
         Key::Left if s.quick.is_some() => {
             step_quick(s, -1);
+            tx.instant();
             true
         }
         Key::Right if s.quick.is_some() => {
             step_quick(s, 1);
+            tx.instant();
             true
         }
         Key::Text(t) if t == " " && plain => {
@@ -535,6 +551,27 @@ pub fn pick_tag_menu(s: &mut State, anchor: &str, tx: &mut Tx) {
     });
 }
 
+/// Download the full-size version of a picture or video that was saved small, in place of it.
+pub fn get_full_size(s: &mut State, id: &str, tx: &mut Tx) {
+    let Some(h) = s.handle.clone() else { return };
+    s.toast("Looking for the full-size version…", tx);
+    let store = s.store.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let r = crate::upgrade::upgrade(&store, &id);
+        h.update(move |s: &mut State, tx| {
+            // Drop decoded copies of the old file so the new one shows.
+            s.handles.borrow_mut().retain(|(p, _), _| !p.to_string_lossy().contains(&id));
+            match r {
+                Ok(crate::upgrade::Upgraded::Bigger(Some((w, h)))) => s.toast(format!("Got the full-size version · {w} × {h}"), tx),
+                Ok(crate::upgrade::Upgraded::Bigger(None)) => s.toast("Got the full-size version", tx),
+                Ok(crate::upgrade::Upgraded::AlreadyBest) => s.toast("This is already the largest version the site has", tx),
+                Err(e) => s.toast(e, tx),
+            }
+        });
+    });
+}
+
 pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
     let Some(first) = s.first_selected_item() else { return };
     let n = s.selection.len();
@@ -566,6 +603,15 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
     }
     if n == 1 && crate::media::dhash_distance(&first.dhash, &first.dhash).is_some() {
         menu = menu.item(PopupItem::new("similar", "Find similar"));
+    }
+    // Saved small from a site whose CDN keeps the original (X, Pinterest, a hover loop…).
+    let upgradable = match first.kind {
+        Kind::Image => !crate::upgrade::better_image_urls(&first.source_url).is_empty(),
+        Kind::Video => !crate::upgrade::better_video_urls(&first.source_url).is_empty(),
+        _ => false,
+    };
+    if n == 1 && upgradable {
+        menu = menu.item(PopupItem::new("fullsize", "Get full-size version"));
     }
     if n == 1 && first.thumb.is_some() && first.kind != Kind::Note {
         menu = menu.item(PopupItem::new("comment", if first.annotations.is_empty() { "Add a comment…".to_string() } else { format!("Comments ({})", first.annotations.len()) }));
@@ -616,6 +662,11 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
             "similar" => {
                 if let Some(id) = s.selection.first().cloned() {
                     find_similar(s, &id);
+                }
+            }
+            "fullsize" => {
+                if let Some(id) = s.selection.first().cloned() {
+                    get_full_size(s, &id, tx);
                 }
             }
             "comment" => {

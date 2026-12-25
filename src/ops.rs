@@ -97,7 +97,16 @@ fn collect(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 /// Download `url` into the library.
 pub fn save_url(store: &Store, url: &str, referer: Option<&str>, opts: &AddOpts) -> Result<String, String> {
-    let d = net::download(url, referer)?;
+    // The full-size version first, where the site's CDN keeps one (see upgrade.rs); a guess
+    // counts only if it comes back as a picture or a video.
+    let better = crate::upgrade::better_image_urls(url).into_iter().chain(crate::upgrade::better_video_urls(url)).find_map(|u| {
+        net::download(&u, referer).ok().filter(|d| !d.bytes.is_empty() && (d.mime.starts_with("image/") || d.mime.starts_with("video/"))).map(|d| (u, d))
+    });
+    let (url, d) = match better {
+        Some((u, d)) => (u, d),
+        None => (url.to_string(), net::download(url, referer)?),
+    };
+    let url = url.as_str();
     if d.bytes.is_empty() {
         return Err("empty download".into());
     }

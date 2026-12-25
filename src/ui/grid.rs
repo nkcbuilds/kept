@@ -28,6 +28,8 @@ pub struct Cell {
     pub kind: Kind,
     pub name: String,
     pub image: Option<PathBuf>,
+    /// The 2048 px preview, for tiles bigger than the thumbnail.
+    pub preview: Option<PathBuf>,
     pub file: Option<PathBuf>,
     pub ext: String,
     pub duration: f64,
@@ -115,6 +117,7 @@ fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
         kind: it.kind,
         name: it.name.clone(),
         image,
+        preview: it.preview.as_deref().map(|p| lib.abs(p)),
         file: lib.file_path(it),
         ext: it.ext.clone(),
         duration: it.duration,
@@ -537,7 +540,11 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
     let r = th::TILE_R;
     let mut body = el().key("media").w(c.w).h(h).radius(r).clip_rounded(r).fill(th::tile_bg());
     let size = bucket(c.w.max(h));
-    let img = c.image.as_ref().and_then(|p| s.image(p, size));
+    // A tile wider than the thumbnail's pixels (a big tile, or a high-DPI screen) draws from the
+    // preview instead, so it never shows a blown-up thumbnail.
+    let need = c.w.max(h) * s.scale.get();
+    let src = if need > crate::media::THUMB_MAX as f32 * 1.05 { c.preview.as_ref().or(c.image.as_ref()) } else { c.image.as_ref() };
+    let img = src.and_then(|p| s.image(p, size));
     let white_card = matches!((c.kind, &img), (Kind::Note, _) | (Kind::Link, None));
     match (c.kind, img) {
         (Kind::Note, _) => body = body.fill(th::card()).child(note_card(c, h)),

@@ -10,6 +10,7 @@ name = "kept"
 path = "src/main.rs"
 
 [dependencies]
+url = "2.5"
 # Rune, the GPU UI framework, pinned to a revision of its dev branch.
 rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", features = ["native-file-dialog", "audio-decode"] }
 # In-window menus drawn in Kept's style, in place of the system's.

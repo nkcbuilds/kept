@@ -83,24 +83,26 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
     // window resizes don't thrash decodes and HiDPI screens decode at exact native pixels.
     let stage_pt = (ww - 160.0).max(wh - th::TITLEBAR_H - 48.0);
     let max_pt: u32 = if stage_pt <= 1024.0 { 1024 } else if stage_pt <= 1536.0 { 1536 } else { 2048 };
-    // Pre-warm the next item's Quick Look image off-thread so pressing Right feels instant.
+    // Decode the pictures either side and upload them to the GPU off the UI thread, so the
+    // arrows switch to a picture that's ready to draw (no empty frame, no stall).
     if it.kind == Kind::Image {
         let (list, _) = s.list();
-        if let Some(i) = list.iter().position(|x| *x == q.id)
-            && let Some(next_id) = list.get(i + 1)
-        {
-            let next_path = {
-                let lib = s.store.lock();
-                lib.get(next_id).filter(|n| n.kind == Kind::Image && n.ext != "svg" && n.ext != "gif").and_then(|n| {
-                    n.preview
-                        .as_deref()
-                        .map(|p| lib.abs(p))
-                        .or_else(|| if crate::library::draws_natively(&n.ext) { lib.file_path(n) } else { None })
-                        .or_else(|| lib.thumb_path(n).filter(|p| !p.to_string_lossy().contains(".src.")))
-                })
-            };
-            if let Some(p) = next_path {
-                let _ = s.image(&p, max_pt);
+        if let Some(i) = list.iter().position(|x| *x == q.id) {
+            let near: Vec<String> = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| list.get(j).cloned()).collect();
+            for near_id in near {
+                let path = {
+                    let lib = s.store.lock();
+                    lib.get(&near_id).filter(|n| n.kind == Kind::Image && n.ext != "svg" && n.ext != "gif").and_then(|n| {
+                        n.preview
+                            .as_deref()
+                            .map(|p| lib.abs(p))
+                            .or_else(|| if crate::library::draws_natively(&n.ext) { lib.file_path(n) } else { None })
+                            .or_else(|| lib.thumb_path(n).filter(|p| !p.to_string_lossy().contains(".src.")))
+                    })
+                };
+                if let Some(im) = path.and_then(|p| s.image(&p, max_pt)) {
+                    im.warm();
+                }
             }
         }
     }
@@ -149,7 +151,12 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                                 .flatten()
                                 .map(|p| s.image(&p, 8192))
                                 .flatten()
-                                .filter(|hi| hi.error().is_none());
+                                .filter(|hi| hi.error().is_none())
+                                // Uploaded off the UI thread, and drawn once it's on the GPU: a
+                                // first draw would otherwise upload ~100 MB mid-gesture and stall.
+                                .inspect(|hi| hi.warm())
+                                .filter(|hi| hi.is_resident() || rune::is_headless());
+                            img.warm();
                             if rune::is_headless() {
                                 // Snapshots don't repaint when a decode lands (the app's image waker
                                 // does that), so a scene waits for its pictures.

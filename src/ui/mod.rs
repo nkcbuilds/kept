@@ -180,10 +180,11 @@ impl QuickLook {
         self.pan = [0.0; 2];
     }
 
-    /// Actual pixels (or twice the size, for a picture already shown at full size), at a point.
+    /// Actual pixels at a point; 200% for a picture that's already shown at about its own size,
+    /// where 100% would hardly change anything.
     pub fn actual_at(&mut self, cx: f32, cy: f32) {
         let k = self.geom.get()[4];
-        let z = if k > 0.0 && k < 0.99 { 1.0 / k } else { 2.0 };
+        let z = if k > 0.0 && k < 0.66 { 1.0 / k } else if k > 0.0 { 2.0 / k } else { 2.0 };
         self.zoom_at(z, cx, cy);
     }
 
@@ -1001,6 +1002,19 @@ pub fn run() {
                     Err(e) => UpdateState::Failed(e),
                 };
                 s.update_card = true;
+            }),
+            // "Get full-size version" on every picture and video that has a source, for testing.
+            ("fullsize", |s| {
+                let ids: Vec<String> = s.store.lock().data.items.iter().filter(|it| matches!(it.kind, Kind::Image | Kind::Video) && !it.source_url.is_empty()).map(|it| it.id.clone()).collect();
+                for id in ids {
+                    match crate::upgrade::upgrade(&s.store, &id) {
+                        Ok(crate::upgrade::Upgraded::Bigger(px)) => eprintln!("kept: {id} upgraded {px:?}"),
+                        Ok(crate::upgrade::Upgraded::AlreadyBest) => eprintln!("kept: {id} already best"),
+                        Err(e) => eprintln!("kept: {id} {e}"),
+                    }
+                    crate::media::process(&s.store, &id);
+                }
+                s.store.save_now();
             }),
             ("update-dot", |s| {
                 s.update = UpdateState::Available(crate::install::Release { version: "0.4.0".into(), notes: String::new(), url: String::new(), asset: None });

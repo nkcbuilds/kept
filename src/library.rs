@@ -491,6 +491,34 @@ impl Library {
         self.push(it, &folders)
     }
 
+    /// Put a better copy of an item's file in its place (the same item, so its tags, folders,
+    /// notes and comments stay): the full-size picture behind a small one that was saved. Its
+    /// size and previews are worked out again by `Store::process`.
+    pub fn replace_file(&mut self, id: &str, bytes: &[u8], mime: Option<&str>, source_url: &str) -> std::io::Result<()> {
+        let staged = StagedFile::from_bytes(bytes, None, mime);
+        let old = self.get(id).ok_or_else(|| std::io::Error::other("no such item"))?.file.clone();
+        let rel = if staged.ext.is_empty() { format!("files/{id}") } else { format!("files/{id}.{}", staged.ext) };
+        write_atomic(&self.abs(&rel), bytes)?;
+        if let Some(o) = old.filter(|o| *o != rel) {
+            let _ = std::fs::remove_file(self.abs(&o));
+        }
+        let hash = staged.hash.clone();
+        if let Some(it) = self.get_mut(id) {
+            it.file = Some(rel);
+            it.ext = staged.ext;
+            it.size = bytes.len() as u64;
+            it.source_url = source_url.to_string();
+            it.width = 0;
+            it.height = 0;
+            it.thumb = None;
+            it.preview = None;
+            it.thumb_failed = false;
+        }
+        self.note_hash(id, &hash);
+        self.touch();
+        Ok(())
+    }
+
     pub fn set_thumb_bytes(&mut self, id: &str, bytes: &[u8]) -> std::io::Result<()> {
         let ext = match sniff_ext(bytes) {
             "" => "jpg",

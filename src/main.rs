@@ -23,6 +23,7 @@ mod net;
 mod ops;
 mod plugins;
 mod psdread;
+mod upgrade;
 mod server;
 mod settings;
 mod tray;

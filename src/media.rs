@@ -392,7 +392,8 @@ fn write_image(img: &DynamicImage, dir: &Path, stem: &str, max: u32) -> Option<S
         }
     } else {
         #[cfg(windows)]
-        let wic_ok = crate::wicimage::encode_jpeg(small, 0.86, &out);
+        // 92: clean edges on type and UI shots, which designers look at closely.
+        let wic_ok = crate::wicimage::encode_jpeg(small, 0.92, &out);
         #[cfg(not(windows))]
         let wic_ok = false;
         wic_ok || {
@@ -400,7 +401,7 @@ fn write_image(img: &DynamicImage, dir: &Path, stem: &str, max: u32) -> Option<S
             std::fs::File::create(&out)
                 .ok()
                 .map(std::io::BufWriter::new)
-                .and_then(|mut f| image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86).encode_image(&rgb).ok())
+                .and_then(|mut f| image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 92).encode_image(&rgb).ok())
                 .is_some()
         }
     };
