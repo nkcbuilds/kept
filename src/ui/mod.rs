@@ -912,7 +912,18 @@ fn scene_quick(s: &mut State, pick: fn(&crate::model::Item) -> bool) {
 
 pub fn run() {
     let headless = rune::is_headless();
-    if !headless && !rune::single_instance("cool.kept.app") {
+    // A separate profile (`KEPT_CONFIG_DIR`, for trying things out) runs beside the everyday
+    // Kept instead of handing over to it.
+    let instance = match std::env::var("KEPT_CONFIG_DIR") {
+        Ok(d) if !d.is_empty() => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            d.to_lowercase().hash(&mut h);
+            format!("cool.kept.app.{:016x}", h.finish())
+        }
+        _ => "cool.kept.app".to_string(),
+    };
+    if !headless && !rune::single_instance(&instance) {
         return;
     }
     // Started by Windows at sign-in: stay in the tray until the icon is clicked.

@@ -32,7 +32,7 @@ pub struct Settings {
     pub ai: AiSettings,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
     /// The provider's id (`claude-code`, `codex`, `anthropic`, `openai`, `gemini`, `local`);

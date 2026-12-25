@@ -125,7 +125,7 @@ const INSTRUCTIONS: &str = "You label items saved to a designer's visual-inspira
 
 Return:
 - title: a short, specific name for what it shows, 2 to 6 words, sentence case, no quotes, no file extension, no site name. Name the thing, not the picture (\"Banking app onboarding screens\", not \"Screenshot of an app\").
-- description: one or two plain sentences, 45 words at most, on what it is and what makes it worth keeping as a reference: layout, style, technique, typography, colour or motion. No preamble like \"This image shows\", and don't mention what the picture doesn't show.
+- description: one or two plain sentences, 45 words at most, on what it is and what makes it worth keeping as a reference: layout, style, technique, typography, colour or motion. No preamble like \"This image shows\", and don't mention what the picture doesn't show. For a video, describe the video itself, as someone watching it would: never mention frames, strips or stills.
 - tags: 3 to 8 tags, lowercase, singular, one or two words each, words separated by spaces. Cover what it is (ui, poster, logo, photo, illustration, 3d, typography, packaging, motion…), its subject, and its style or notable techniques. When the library already has a tag for an idea, use that exact tag instead of a new near-duplicate. No colour tags unless colour is the point. No hashtags.
 
 Use only the picture and the facts given. Don't guess brand names you can't read. Write in English.";
@@ -304,6 +304,12 @@ fn claude_code(model: &str, input: &Input) -> Result<Suggestion, Error> {
         .collect();
     content.push(serde_json::json!({"type": "text", "text": input.context}));
     let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
+    // The instructions go in a file: an npm install runs claude.cmd, and a batch file can't
+    // take an argument with line breaks in it.
+    let instructions = scratch_dir().join("instructions.txt");
+    if std::fs::read_to_string(&instructions).ok().as_deref() != Some(INSTRUCTIONS) {
+        crate::library::write_atomic(&instructions, INSTRUCTIONS.as_bytes()).map_err(|e| Error::Item(format!("Claude Code: {e}")))?;
+    }
     let mut c = Command::new(&exe);
     c.current_dir(scratch_dir()).args([
         "-p",
@@ -319,9 +325,9 @@ fn claude_code(model: &str, input: &Input) -> Result<Suggestion, Error> {
         "--strict-mcp-config",
         "--no-session-persistence",
         "--disable-slash-commands",
-        "--system-prompt",
-        INSTRUCTIONS,
-    ]);
+        "--system-prompt-file",
+    ])
+    .arg(&instructions);
     if !model.is_empty() {
         c.args(["--model", model]);
     }
@@ -378,7 +384,7 @@ fn codex(model: &str, input: &Input) -> Result<Suggestion, Error> {
     let (ok, out, err) = run(c, prompt.as_bytes(), Duration::from_secs(240)).map_err(|e| Error::Item(format!("Codex: {e}")))?;
     let text = std::fs::read_to_string(&answer).unwrap_or_default();
     if !ok || text.trim().is_empty() {
-        let msg = err.lines().chain(out.lines()).map(str::trim).filter(|l| l.to_lowercase().contains("error")).last().map(str::to_string).or_else(|| first_line(&err)).unwrap_or_else(|| "no answer".into());
+        let msg = err.lines().chain(out.lines()).map(str::trim).rfind(|l| l.to_lowercase().contains("error")).map(str::to_string).or_else(|| first_line(&err)).unwrap_or_else(|| "no answer".into());
         let l = msg.to_lowercase();
         return Err(if l.contains("not logged in") || l.contains("codex login") || l.contains("401") {
             Error::Setup("Codex isn't signed in. Open a terminal, run codex login, then try again.".into())
@@ -527,7 +533,7 @@ pub fn list_models(p: Provider, local: &str) -> Result<Vec<String>, String> {
             let rt = runtime().map_err(|e| e.to_string())?;
             rt.block_on(async {
                 let client = anthropic_client(&key).map_err(|e| e.to_string())?;
-                let page = client.models().list(anthropic::types::models::ModelListParams::new()).await.map_err(|e| e.to_string())?;
+                let page = client.models().list(anthropic::types::models::ModelListParams::new().limit(1000)).await.map_err(|e| e.to_string())?;
                 Ok(page.data.into_iter().map(|m| m.id).collect())
             })
         }
@@ -842,6 +848,10 @@ pub fn enqueue(store: &Store, ids: Vec<String>) {
 fn worker(rx: Receiver<Task>) {
     // Items that failed this session, so automatic tagging doesn't keep trying them.
     let mut failed: HashSet<String> = HashSet::new();
+    // After a setup problem (not signed in, a wrong key, the local server off), automatic
+    // tagging waits, rather than trying again every few seconds, until the settings change,
+    // a run the user asked for works, or ten minutes pass.
+    let mut paused: Option<(AiSettings, Instant)> = None;
     loop {
         match rx.recv_timeout(Duration::from_secs(8)) {
             Ok(task) => {
@@ -852,12 +862,20 @@ fn worker(rx: Receiver<Task>) {
                         ids.extend(more.ids.into_iter().filter(|i| !ids.contains(i)).collect::<Vec<_>>());
                     }
                 }
-                run_batch(&task.store, ids, true, &mut failed);
+                if run_batch(&task.store, ids, true, &mut failed) {
+                    paused = None;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let s = current();
                 if !s.auto || Config::from_settings(&s).is_none() {
                     continue;
+                }
+                if let Some((when, at)) = &paused {
+                    if *when == s && at.elapsed() < Duration::from_secs(600) {
+                        continue;
+                    }
+                    paused = None;
                 }
                 let Some(store) = WATCH.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
                 let ids: Vec<String> = {
@@ -873,8 +891,8 @@ fn worker(rx: Receiver<Task>) {
                     v.sort_by_key(|it| std::cmp::Reverse(it.added));
                     v.into_iter().take(50).map(|it| it.id.clone()).collect()
                 };
-                if !ids.is_empty() {
-                    run_batch(&store, ids, false, &mut failed);
+                if !ids.is_empty() && !run_batch(&store, ids, false, &mut failed) {
+                    paused = Some((s, Instant::now()));
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return,
@@ -886,22 +904,24 @@ fn worker(rx: Receiver<Task>) {
 pub fn describe_now(store: &Store, ids: Vec<String>) -> Option<String> {
     let mut failed = HashSet::new();
     run_batch(store, ids, true, &mut failed);
-    store.jobs().into_iter().filter_map(|j| j.error).last()
+    store.jobs().into_iter().rev().find_map(|j| j.error)
 }
 
-fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<String>) {
+/// Run one batch; false if it stopped on a setup problem.
+fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<String>) -> bool {
     let settings = current();
     let Some(mut cfg) = Config::from_settings(&settings) else {
         let job = store.job_start("Describe and tag");
         store.job_finish(job, Some("Choose an AI provider in Settings › AI first".into()));
-        return;
+        return false;
     };
     // A local server with no model chosen: settle on its first one now, so every item in the
     // batch uses the same model and the note says which.
-    if cfg.provider == Provider::Local && cfg.model.trim().is_empty() {
-        if let Some(m) = list_openai_models(cfg.provider, &cfg.local_url).ok().and_then(|m| m.into_iter().next()) {
-            cfg.model = m;
-        }
+    if cfg.provider == Provider::Local
+        && cfg.model.trim().is_empty()
+        && let Some(m) = list_openai_models(cfg.provider, &cfg.local_url).ok().and_then(|m| m.into_iter().next())
+    {
+        cfg.model = m;
     }
     let by = cfg.label();
     let total = ids.len();
@@ -909,7 +929,9 @@ fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<
     let job = store.job_start(&what(0));
     let generation = store.generation();
     let mut done = 0;
+    let mut empty = 0;
     let mut last_error = None;
+    let mut setup = false;
     for (i, id) in ids.iter().enumerate() {
         if store.generation() != generation {
             break;
@@ -921,6 +943,7 @@ fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<
         store.job_update(job, Some(&what(i)), i as f32 / total as f32);
         let Some(input) = input_for(store, id) else {
             failed.insert(id.clone());
+            empty += 1;
             continue;
         };
         match suggest(&cfg, &input) {
@@ -930,6 +953,7 @@ fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<
             }
             Err(Error::Setup(e)) => {
                 last_error = Some(e);
+                setup = true;
                 break;
             }
             Err(Error::Item(e)) => {
@@ -938,12 +962,17 @@ fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<
             }
         }
     }
+    // Asked about items with nothing to look at or read yet (a file with no preview).
+    if last_error.is_none() && done == 0 && empty > 0 && asked {
+        last_error = Some(if total == 1 { "There's nothing in it to look at or read yet".into() } else { "None of them has anything to look at or read yet".into() });
+    }
     let err = match (&last_error, done) {
         (Some(e), 0) => Some(e.clone()),
         (Some(e), n) if asked => Some(format!("Tagged {n} of {total}; {e}")),
         _ => None,
     };
     store.job_finish(job, err);
+    !setup
 }
 
 #[cfg(test)]

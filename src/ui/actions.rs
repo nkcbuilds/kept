@@ -1468,6 +1468,10 @@ pub fn ai_check(s: &mut State) {
     let Some(h) = s.handle.clone() else { return };
     s.ai.checking = true;
     let local = s.settings.ai.local_url.clone();
+    // A saved key is a quick look in Credential Manager: show it at once, not "Checking…".
+    for p in crate::ai::PROVIDERS.into_iter().filter(|p| p.uses_key()) {
+        s.ai.status.insert(p.id().to_string(), crate::ai::status(p, &local));
+    }
     std::thread::spawn(move || {
         // In parallel: the CLIs take a moment each to answer.
         let checks: Vec<_> = crate::ai::PROVIDERS
@@ -1508,6 +1512,8 @@ pub fn ai_remove_key(s: &mut State, tx: &mut Tx) {
     ai_check(s);
 }
 
+const DEFAULT_MODEL: &str = "default";
+
 /// The models the shown provider offers, in a menu under the Choose button.
 pub fn ai_models_menu(s: &mut State) {
     ai_commit(s);
@@ -1525,13 +1531,14 @@ pub fn ai_models_menu(s: &mut State) {
                 Err(e) => return s.toast(format!("Couldn't list models: {e}"), tx),
             };
             let current = s.ai.model.text.trim().to_string();
-            let mut menu = PopupMenu::new().item(PopupItem::new("", format!("Default{}", if p.default_model().is_empty() { String::new() } else { format!(" ({})", p.default_model()) })).checked(current.is_empty()));
-            for m in models.iter().take(60) {
+            // Menu ids can't be empty: "default" stands for no model of your own.
+            let mut menu = PopupMenu::new().item(PopupItem::new(DEFAULT_MODEL, format!("Default{}", if p.default_model().is_empty() { String::new() } else { format!(" ({})", p.default_model()) })).checked(current.is_empty()));
+            for m in models.iter().filter(|m| m.as_str() != DEFAULT_MODEL).take(60) {
                 menu = menu.item(PopupItem::new(m.clone(), m.clone()).checked(*m == current));
             }
             tx.popup_menu(menu, PopupAnchor::from("ai-model-choose"), move |s: &mut State, pick, _| {
                 if let Some(m) = pick {
-                    s.ai.model = TextEdit::new(m);
+                    s.ai.model = TextEdit::new(if m == DEFAULT_MODEL { "" } else { m });
                     ai_commit(s);
                 }
             });

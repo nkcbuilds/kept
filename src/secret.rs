@@ -27,7 +27,7 @@ mod imp {
 
     /// Kept writes UTF-8; cmdkey and some other tools write UTF-16.
     fn decode(b: &[u8]) -> Option<String> {
-        if b.len() >= 2 && b.len() % 2 == 0 && b.iter().skip(1).step_by(2).all(|&x| x == 0) {
+        if b.len() >= 2 && b.len().is_multiple_of(2) && b.iter().skip(1).step_by(2).all(|&x| x == 0) {
             return String::from_utf16(&b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok();
         }
         String::from_utf8(b.to_vec()).ok()
