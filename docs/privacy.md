@@ -16,6 +16,13 @@ The extension reads pages only to find what you point at (for example, the full-
 an image or the best version of a video) and to draw its Save button, picker and notices. It does
 nothing with a page until you ask it to save.
 
+To download a video that streams (it has no file of its own), Kept runs yt-dlp on the page
+on your computer. The extension gives Kept that site's cookies for the download, so it can
+reach posts you can see while signed in; they're written to a temporary file on your
+computer, used only for that download and deleted straight after. The first time, Kept
+downloads yt-dlp, and ffmpeg and deno if they aren't installed, from their official GitHub
+releases, and it checks for a newer yt-dlp once a day.
+
 To check whether the current page is already in your library, the popup asks the Kept app on your
 computer. It stores its own settings (such as which shortcuts are on and your default collection)
 in your browser's extension storage.

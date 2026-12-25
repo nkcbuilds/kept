@@ -1,0 +1,266 @@
+//! The video downloader Kept hands a page to when the video on it has no file of its own
+//! (X, YouTube, Instagram, TikTok, Vimeo… play from streams): yt-dlp, with ffmpeg to join the
+//! separate video and audio streams, and deno, which yt-dlp needs to read YouTube.
+//!
+//! Kept uses copies already on the PC (its own tools folder, then PATH, then winget's), and
+//! downloads what's missing into `%LOCALAPPDATA%\Kept\tools` the first time a video needs it.
+
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const FFMPEG_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+
+/// Kept's own tools folder.
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Kept").join("tools")
+}
+
+#[cfg(windows)]
+fn hide(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+#[cfg(not(windows))]
+fn hide(_: &mut Command) {}
+
+fn runs(exe: &Path, arg: &str) -> bool {
+    let mut c = Command::new(exe);
+    c.arg(arg).stdout(Stdio::null()).stderr(Stdio::null());
+    hide(&mut c);
+    c.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// `name.exe` in Kept's tools folder, on PATH, or in winget's links or packages.
+pub fn find(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}.exe");
+    let own = dir().join(&exe);
+    if own.is_file() {
+        return Some(own);
+    }
+    let mut c = Command::new("where");
+    c.arg(&exe);
+    hide(&mut c);
+    if let Ok(o) = c.output()
+        && o.status.success()
+        && let Some(line) = String::from_utf8_lossy(&o.stdout).lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        return Some(PathBuf::from(line));
+    }
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft").join("WinGet");
+    let link = local.join("Links").join(&exe);
+    if link.is_file() {
+        return Some(link);
+    }
+    // winget's ffmpeg packages keep it under Packages\<id>\ffmpeg-*\bin.
+    let pkgs = std::fs::read_dir(local.join("Packages")).ok()?;
+    for p in pkgs.flatten() {
+        if !p.file_name().to_string_lossy().to_ascii_lowercase().contains(name) {
+            continue;
+        }
+        for sub in std::fs::read_dir(p.path()).ok()?.flatten() {
+            let candidate = sub.path().join("bin").join(&exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// The tools a download needs, found or fetched.
+pub struct Tools {
+    pub ytdlp: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub deno: Option<PathBuf>,
+}
+
+/// Find the tools, downloading any that are missing; `status` hears what's happening.
+pub fn ensure(status: &dyn Fn(&str, f32)) -> Result<Tools, String> {
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    // Always Kept's own yt-dlp, kept current: an old copy elsewhere breaks as sites change.
+    let ytdlp = dir().join("yt-dlp.exe");
+    if !(ytdlp.is_file() && runs(&ytdlp, "--version")) {
+        fetch(YTDLP_URL, &ytdlp, &|f| status("Getting the video downloader", f))?;
+    }
+    let ffmpeg = match find("ffmpeg").filter(|p| runs(p, "-version")) {
+        Some(p) => p,
+        None => {
+            fetch_from_zip(FFMPEG_URL, "ffmpeg.exe", &dir().join("ffmpeg.exe"), &|f| status("Getting ffmpeg", f))?;
+            dir().join("ffmpeg.exe")
+        }
+    };
+    let deno = match find("deno").filter(|p| runs(p, "--version")) {
+        Some(p) => Some(p),
+        None => fetch_from_zip(DENO_URL, "deno.exe", &dir().join("deno.exe"), &|f| status("Getting deno for YouTube", f)).ok().map(|_| dir().join("deno.exe")),
+    };
+    // Kept's own yt-dlp keeps up with the sites (they change often): update once a day.
+    if ytdlp.starts_with(dir()) {
+        let stamp = dir().join("yt-dlp.updated");
+        let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() < 24 * 3600);
+        if !fresh {
+            status("Updating the video downloader", 0.0);
+            let mut c = Command::new(&ytdlp);
+            c.arg("-U").stdout(Stdio::null()).stderr(Stdio::null());
+            hide(&mut c);
+            let _ = c.status();
+            let _ = std::fs::write(&stamp, b"");
+        }
+    }
+    Ok(Tools { ytdlp, ffmpeg, deno })
+}
+
+/// Stream `url` into `to`, reporting how much has arrived.
+fn fetch(url: &str, to: &Path, progress: &dyn Fn(f32)) -> Result<(), String> {
+    let resp = crate::net::agent().get(url).call().map_err(|e| format!("couldn't download {url}: {e}"))?;
+    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let part = to.with_extension("part");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&part).map_err(|e| e.to_string())?);
+    let mut r = resp.into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
+    loop {
+        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        got += n as u64;
+        if total > 0 {
+            progress(got as f32 / total as f32);
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    if total > 0 && got != total {
+        let _ = std::fs::remove_file(&part);
+        return Err("the download stopped before the end".into());
+    }
+    std::fs::rename(&part, to).map_err(|e| e.to_string())
+}
+
+/// Download a zip and keep one file from it.
+fn fetch_from_zip(url: &str, file: &str, to: &Path, progress: &dyn Fn(f32)) -> Result<(), String> {
+    let zip_path = to.with_extension("zip");
+    fetch(url, &zip_path, progress)?;
+    let r = (|| {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let name = (0..z.len()).filter_map(|i| z.by_index(i).ok().map(|f| f.name().to_string())).find(|n| n.ends_with(&format!("/{file}")) || n == file).ok_or(format!("{file} isn't in the download"))?;
+        let mut f = z.by_name(&name).map_err(|e| e.to_string())?;
+        let mut out = std::fs::File::create(to).map_err(|e| e.to_string())?;
+        std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })();
+    let _ = std::fs::remove_file(&zip_path);
+    r
+}
+
+/// A Netscape cookie file (what yt-dlp reads) from the cookies the extension sent: each has
+/// domain, path, secure, hostOnly, expirationDate, name and value, as chrome.cookies gives them.
+pub fn cookie_file(cookies: &[serde_json::Value], to: &Path) -> std::io::Result<()> {
+    let mut s = String::from("# Netscape HTTP Cookie File\n");
+    for c in cookies {
+        let (Some(name), Some(value), Some(domain)) = (c["name"].as_str(), c["value"].as_str(), c["domain"].as_str()) else { continue };
+        if name.contains(['\t', '\n']) || value.contains(['\t', '\n']) {
+            continue;
+        }
+        let host_only = c["hostOnly"].as_bool().unwrap_or(false);
+        let domain = if host_only { domain.trim_start_matches('.').to_string() } else if domain.starts_with('.') { domain.to_string() } else { format!(".{domain}") };
+        let expiry = c["expirationDate"].as_f64().map(|e| e as i64).unwrap_or(0);
+        s.push_str(&format!(
+            "{domain}\t{}\t{}\t{}\t{expiry}\t{name}\t{value}\n",
+            if host_only { "FALSE" } else { "TRUE" },
+            c["path"].as_str().unwrap_or("/"),
+            if c["secure"].as_bool().unwrap_or(false) { "TRUE" } else { "FALSE" },
+        ));
+    }
+    std::fs::write(to, s)
+}
+
+/// A video yt-dlp brought in.
+pub struct Video {
+    pub path: PathBuf,
+    pub title: String,
+    pub url: String,
+}
+
+/// Download the video on `page` into `out_dir` at the best quality, preferring what Windows
+/// plays natively (H.264 and AAC) when the sizes are the same, merged into one MP4.
+/// `cookies` is a Netscape cookie file for sites that need the user signed in.
+pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &Path, cookies: Option<&Path>, on_title: &dyn Fn(&str), progress: &dyn Fn(f32)) -> Result<Video, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut c = Command::new(&tools.ytdlp);
+    // One video: the page's, or the `index`th of a post with several.
+    match index {
+        Some(n) => c.args(["--yes-playlist", "--playlist-items", &n.to_string()]),
+        None => c.arg("--no-playlist"),
+    };
+    // --print makes yt-dlp quiet; --progress brings the progress lines back.
+    c.args(["--newline", "--progress", "--no-mtime", "--no-part", "--no-warnings"])
+        // YouTube's player checks are solved by a script yt-dlp fetches and runs in deno.
+        .args(["--remote-components", "ejs:github"])
+        .args(["-f", "bv*+ba/b", "-S", "res,fps,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"])
+        .args(["--progress-template", "download:KEPT %(progress._percent_str)s"])
+        .args(["--print", "before_dl:KEPTTITLE %(title)s"])
+        .args(["--print", "after_move:KEPTFILE %(filepath)s"])
+        .arg("--ffmpeg-location")
+        .arg(&tools.ffmpeg)
+        .arg("-P")
+        .arg(out_dir)
+        .args(["-o", "%(id)s.%(ext)s"]);
+    if let Some(d) = &tools.deno {
+        c.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
+    }
+    if let Some(k) = cookies {
+        c.arg("--cookies").arg(k);
+    }
+    c.arg("--").arg(page);
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide(&mut c);
+    let mut child = c.spawn().map_err(|e| format!("couldn't start yt-dlp: {e}"))?;
+    let stderr = child.stderr.take();
+    let errs = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let (mut title, mut file) = (String::new(), None);
+    // Several downloads (video, then audio) each count 0→100; show the video's, then hold.
+    let mut stream = 0;
+    let mut last = 0.0f32;
+    if let Some(out) = child.stdout.take() {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if let Some(p) = line.strip_prefix("KEPT ") {
+                if let Ok(v) = p.trim().trim_end_matches('%').trim().parse::<f32>() {
+                    let f = v / 100.0;
+                    if f + 0.2 < last {
+                        stream += 1;
+                    }
+                    last = f;
+                    // The video stream is most of the bytes: 0–90%, audio and merging the rest.
+                    progress(if stream == 0 { f * 0.9 } else { 0.9 + f * 0.08 });
+                }
+            } else if let Some(t) = line.strip_prefix("KEPTTITLE ") {
+                title = t.to_string();
+                on_title(&title);
+            } else if let Some(f) = line.strip_prefix("KEPTFILE ") {
+                file = Some(PathBuf::from(f));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let errs = errs.join().unwrap_or_default();
+    match file.filter(|p| p.is_file()) {
+        Some(path) if status.success() => Ok(Video { path, title, url: page.to_string() }),
+        _ => {
+            let why = errs.lines().filter(|l| l.contains("ERROR")).last().unwrap_or(errs.lines().last().unwrap_or("")).replace("ERROR: ", "");
+            Err(if why.trim().is_empty() { "yt-dlp couldn't download this video".into() } else { why.trim().chars().take(300).collect() })
+        }
+    }
+}

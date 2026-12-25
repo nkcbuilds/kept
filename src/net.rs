@@ -7,13 +7,100 @@ use std::time::Duration;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Kept/0.2";
 pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        // No limit on the whole transfer (a video can take minutes), only on silence.
+        .timeout_read(Duration::from_secs(45))
+        .timeout_write(Duration::from_secs(45))
+        .resolver(ipv4_first)
         .user_agent(UA)
         .redirects(8)
         .build()
+}
+
+/// The host's addresses with IPv4 first. ureq gives all of them one connect deadline, so an
+/// IPv6 address that doesn't answer (common on home networks) would use it all up and the IPv4
+/// one would never be tried: video.twimg.com timed out that way while curl got it at once.
+fn ipv4_first(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    Ok(addrs)
+}
+
+/// Files bigger than this (and every video) are streamed to disk rather than held in memory.
+const STREAM_OVER: u64 = 64 * 1024 * 1024;
+/// The most Kept downloads for one item.
+const MAX_FILE: u64 = 16 * 1024 * 1024 * 1024;
+
+/// A download that went straight to a file: big files and videos.
+pub struct FileDownload {
+    pub path: std::path::PathBuf,
+    pub filename: Option<String>,
+}
+
+pub enum Fetched {
+    Memory(Download),
+    File(FileDownload),
+}
+
+fn open(url: &str, referer: Option<&str>) -> Result<(ureq::Response, String, Option<String>, Option<u64>), String> {
+    let mut req = agent().get(url).set("Accept", "image/avif,image/webp,image/*,video/*,*/*;q=0.8");
+    if let Some(r) = referer.filter(|r| r.starts_with("http")) {
+        req = req.set("Referer", r);
+    }
+    let resp = req.call().map_err(|e| e.to_string())?;
+    let mime = resp.content_type().to_string();
+    let len = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+    let filename = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|s| !s.is_empty() && s.contains('.'))
+        .map(percent_decode);
+    Ok((resp, mime, filename, len))
+}
+
+/// Download `url`: small files into memory, videos and anything big straight into a file in
+/// `dir` (which the caller imports and then removes).
+pub fn download_any(url: &str, referer: Option<&str>, dir: &std::path::Path) -> Result<Fetched, String> {
+    if url.starts_with("data:") {
+        return download(url, referer).map(Fetched::Memory);
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http(s) URLs can be downloaded".into());
+    }
+    let (resp, mime, filename, len) = open(url, referer)?;
+    if !(mime.starts_with("video/") || len.is_some_and(|n| n > STREAM_OVER)) {
+        let mut bytes = Vec::with_capacity(len.unwrap_or(0) as usize);
+        resp.into_reader().take(MAX_DOWNLOAD + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_DOWNLOAD {
+            return Err("The file is too big to download into memory.".into());
+        }
+        return Ok(Fetched::Memory(Download { bytes, mime, filename }));
+    }
+    if len.is_some_and(|n| n > MAX_FILE) {
+        return Err("The file is over 16 GB.".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let name = filename.clone().unwrap_or_else(|| "download".into());
+    let path = dir.join(format!("{}-{name}", crate::library::new_id()));
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&path).map_err(|e| e.to_string())?);
+    let copied = std::io::copy(&mut resp.into_reader().take(MAX_FILE), &mut out).and_then(|n| std::io::Write::flush(&mut out).map(|_| n));
+    drop(out);
+    match copied {
+        // A short read means the connection dropped: don't keep half a video.
+        Ok(n) if len.is_none_or(|l| n == l) && n > 0 => Ok(Fetched::File(FileDownload { path, filename })),
+        Ok(_) => {
+            let _ = std::fs::remove_file(&path);
+            Err("The download stopped before the end.".into())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            Err(e.to_string())
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -45,20 +132,16 @@ pub fn download(url: &str, referer: Option<&str>) -> Result<Download, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("only http(s) URLs can be downloaded".into());
     }
-    let mut req = agent().get(url).set("Accept", "image/avif,image/webp,image/*,video/*,*/*;q=0.8");
-    if let Some(r) = referer.filter(|r| r.starts_with("http")) {
-        req = req.set("Referer", r);
+    let (resp, mime, filename, len) = open(url, referer)?;
+    if len.is_some_and(|n| n > MAX_DOWNLOAD) {
+        return Err("The file is too big to download into memory.".into());
     }
-    let resp = req.call().map_err(|e| e.to_string())?;
-    let mime = resp.content_type().to_string();
-    let filename = url
-        .split(['?', '#'])
-        .next()
-        .and_then(|p| p.rsplit('/').next())
-        .filter(|s| !s.is_empty() && s.contains('.'))
-        .map(percent_decode);
     let mut bytes = Vec::new();
-    resp.into_reader().take(MAX_DOWNLOAD).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    resp.into_reader().take(MAX_DOWNLOAD + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    // Over the limit is an error, never a file silently cut short.
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err("The file is too big to download into memory.".into());
+    }
     Ok(Download { bytes, mime, filename })
 }
 

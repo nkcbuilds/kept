@@ -169,11 +169,22 @@
   }
 
   // ---------- last right-clicked element; Alt+right-click saves at once ----------
-  let lastPoint = null;
-  on(document, 
+  // What the right-click landed on, looked up at the moment of the click: the page can scroll
+  // or change before the menu item is chosen. Noted on the press too, on the window ahead of
+  // the page, since some sites (X on its videos) take the right-click for a menu of their own.
+  let lastHit = null;
+  const noteHit = (e) => {
+    const inView = e.clientX >= 0 && e.clientY >= 0 && e.clientX <= innerWidth && e.clientY <= innerHeight;
+    if (!e.isTrusted || !inView) return;
+    lastHit = { at: Date.now(), d: R.at(e.clientX, e.clientY), x: e.clientX, y: e.clientY };
+  };
+  on(window, 'pointerdown', (e) => {
+    if (e.button === 2) noteHit(e);
+  }, true);
+  on(window, 
     'contextmenu',
     (e) => {
-      lastPoint = { x: e.clientX, y: e.clientY };
+      noteHit(e);
       if (!opts.altClick || !e.altKey) return;
       const d = R.at(e.clientX, e.clientY);
       if (!d) return;
@@ -209,7 +220,8 @@
     el.classList.toggle('busy', state === 'busy');
     el.classList.toggle('done', state === 'done');
     const main = el.querySelector('.main');
-    const what = current && current.kind === 'video' && current.src ? ' video' : '';
+    // Every video saves as a video now: a file directly, or through yt-dlp from its page.
+    const what = current && current.kind === 'video' ? ' video' : '';
     if (state === 'busy') main.innerHTML = `${spinner()}<span>Saving</span>`;
     else if (state === 'done') main.innerHTML = `${ICON.check}<span>Saved</span>`;
     else main.innerHTML = `${ICON.save}<span>Save${what}</span>`;
@@ -991,10 +1003,16 @@
         else if (msg.done < msg.total) showToast({ title: `Saving ${msg.done + 1} of ${msg.total}…`, state: 'busy' });
         break;
       case 'kept-resolve-last': {
-        // What the right-click landed on, looked at through overlays and links.
-        const pt = lastPoint;
+        // What the right-click landed on, looked at through overlays and links; its element is
+        // described again for the freshest source (the full list of renditions, X's MP4s).
+        const hit = lastHit;
         R.warm().then(() => {
-          const d = pt ? R.at(pt.x, pt.y) : null;
+          let d = hit && hit.d;
+          if (d && d.el && d.el.isConnected) {
+            const fresh = R.describe(d.el);
+            if (fresh && (fresh.src || !d.src)) d = fresh;
+          }
+          else if (hit) d = R.at(hit.x, hit.y);
           sendResponse(d ? R.request(d) : null);
         });
         return true;

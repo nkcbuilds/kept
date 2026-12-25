@@ -286,7 +286,7 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>, indices: &Rc<
         return area.child(tag_cloud(s));
     }
     if list.is_empty() {
-        return area.child(empty_state(s)).on_press(|s: &mut State| {
+        return area.child(empty_state(s)).children(jobs(s)).on_press(|s: &mut State| {
             s.selection.clear();
             s.selection_changed();
             s.load_inspector();
@@ -348,6 +348,49 @@ pub fn grid(s: &State, cx: &mut Cx<State>, list: &Rc<Vec<String>>, indices: &Rc<
             }),
     )
     .child(super::toolbar::float_controls(s))
+    .children(jobs(s))
+}
+
+/// Downloads running in the background (videos through yt-dlp), in the grid's corner: what
+/// it's getting and how far along, or why it failed.
+fn jobs(s: &State) -> Option<El> {
+    let jobs = s.store.jobs();
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut c = col().key("jobs").pin(Some(PAD + 2.0), None, None, Some(18.0)).gap(8.0).items_start();
+    for j in jobs.iter().rev().take(3) {
+        let failed = j.error.is_some();
+        let text_ = match &j.error {
+            Some(e) => e.clone(),
+            None if j.progress > 0.0 => format!("{} · {}%", j.label, (j.progress * 100.0).round() as i32),
+            None => format!("{}…", j.label.trim_end_matches('…')),
+        };
+        let w = 360.0;
+        c = c.child(
+            col()
+                .key(format!("job-{}", j.id))
+                .w(w)
+                .padding(12.0)
+                .gap(9.0)
+                .radius(12.0)
+                .fill(Color::srgba(0x2a2a2af2))
+                .border(1.0, Color::srgba(0xffffff14))
+                .shadow(8.0, 24.0, Color::srgba(0x00000080))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(9.0)
+                        .items_start()
+                        .child(el().size(8.0, 8.0).mt(5.0).radius(4.0).fill(if failed { th::danger() } else { th::accent() }))
+                        .child(text(text_).font(th::SMALL_M.lh(18.0)).color(th::white()).wrap().grow(1.0).shrink().min_w(0.0)),
+                )
+                .children((!failed).then(|| {
+                    el().w_full().h(3.0).radius(2.0).fill(Color::srgba(0xffffff1a)).child(el().w(((w - 24.0) * j.progress.clamp(0.03, 1.0)).round()).h(3.0).radius(2.0).fill(th::accent()))
+                })),
+        );
+    }
+    Some(c)
 }
 
 fn grid_row(s: &State, r: &GridRow, layout: Layout, labels: bool) -> El {

@@ -96,17 +96,91 @@ fn collect(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 }
 
 /// Download `url` into the library.
+/// The site's name for a message: "x.com" from "https://x.com/…".
+fn host(url: &str) -> String {
+    url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).trim_start_matches("www.").to_string()
+}
+
+/// Download the video on `page` with yt-dlp, for videos with no file of their own (they play
+/// from streams). Runs in the background as a job the window shows. `cookies` (the site's, from
+/// the extension) let it reach posts the user sees signed in; they're written to a file only
+/// for the download and removed after. If the video can't be had, the frame the extension
+/// sent is kept with a link back to the page, and the job says so.
+pub fn save_page_video(store: &Store, page: &str, index: Option<u32>, cookies: Vec<serde_json::Value>, frame: Option<Vec<u8>>, opts: &AddOpts) {
+    let (store, page, opts) = (store.clone(), page.to_string(), opts.clone());
+    std::thread::spawn(move || {
+        let job = store.job_start(&format!("Getting the video from {}", host(&page)));
+        let dir = store.root().join(".downloads");
+        let r = (|| {
+            let tools = crate::tools::ensure(&|what, f| store.job_update(job, Some(what), f))?;
+            store.job_update(job, Some(&format!("Downloading the video from {}", host(&page))), 0.0);
+            let _ = std::fs::create_dir_all(&dir);
+            let jar = (!cookies.is_empty()).then(|| dir.join(format!("{}.cookies.txt", crate::library::new_id()))).filter(|p| crate::tools::cookie_file(&cookies, p).is_ok());
+            let v = crate::tools::download_video(&tools, &page, index, &dir, jar.as_deref(), &|t| store.job_update(job, Some(&format!("Downloading \u{201c}{t}\u{201d}")), 0.0), &|f| store.job_update(job, None, f));
+            if let Some(j) = &jar {
+                let _ = std::fs::remove_file(j);
+            }
+            let v = v?;
+            let mut o = opts.clone();
+            if o.name.is_none() && !v.title.is_empty() {
+                o.name = Some(v.title.clone());
+            }
+            if o.url.is_empty() {
+                o.url = v.url.clone();
+            }
+            o.source_url = v.url.clone();
+            let added = store.add_file(&v.path, &o).map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&v.path);
+            let id = added?;
+            store.process(&id);
+            Ok::<String, String>(id)
+        })();
+        match r {
+            Ok(_) => store.job_finish(job, None),
+            Err(e) => {
+                let kept_frame = frame.is_some();
+                if let Some(shot) = frame {
+                    let mut o = opts.clone();
+                    o.tags.push("video".into());
+                    let id = store.edit(|lib| lib.add_link(&page, &o));
+                    enrich_link(&store, &id, Some(shot));
+                }
+                let tail = if kept_frame { " Kept the frame with a link instead." } else { "" };
+                store.job_finish(job, Some(format!("Couldn't download the video: {e}.{tail}")));
+            }
+        }
+    });
+}
+
 pub fn save_url(store: &Store, url: &str, referer: Option<&str>, opts: &AddOpts) -> Result<String, String> {
     // The full-size version first, where the site's CDN keeps one (see upgrade.rs); a guess
     // counts only if it comes back as a picture or a video.
     let better = crate::upgrade::better_image_urls(url).into_iter().chain(crate::upgrade::better_video_urls(url)).find_map(|u| {
         net::download(&u, referer).ok().filter(|d| !d.bytes.is_empty() && (d.mime.starts_with("image/") || d.mime.starts_with("video/"))).map(|d| (u, d))
     });
-    let (url, d) = match better {
-        Some((u, d)) => (u, d),
-        None => (url.to_string(), net::download(url, referer)?),
+    let (url, fetched) = match better {
+        Some((u, d)) => (u, net::Fetched::Memory(d)),
+        None => (url.to_string(), net::download_any(url, referer, &store.root().join(".downloads"))?),
     };
     let url = url.as_str();
+    let d = match fetched {
+        net::Fetched::Memory(d) => d,
+        // Big files and videos arrive on disk: import that file, then tidy up.
+        net::Fetched::File(f) => {
+            let mut o = opts.clone();
+            if o.source_url.is_empty() && url.starts_with("http") {
+                o.source_url = url.to_string();
+            }
+            if o.name.is_none() {
+                o.name = f.filename.as_deref().map(|n| n.rsplit_once('.').map(|(s, _)| s).unwrap_or(n).to_string());
+            }
+            let r = store.add_file(&f.path, &o).map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&f.path);
+            let id = r?;
+            store.process(&id);
+            return Ok(id);
+        }
+    };
     if d.bytes.is_empty() {
         return Err("empty download".into());
     }

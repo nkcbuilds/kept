@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Kept: save to your library",
   "short_name": "Kept",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Save images, videos, any part of a page, screenshots and notes from any site into the Kept desktop library on Windows.",
   "icons": {
     "16": "icons/icon16.png",
@@ -26,7 +26,8 @@
     "activeTab",
     "scripting",
     "storage",
-    "alarms"
+    "alarms",
+    "cookies"
   ],
   "host_permissions": [
     "<all_urls>"

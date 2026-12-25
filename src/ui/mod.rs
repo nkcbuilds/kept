@@ -981,6 +981,12 @@ pub fn run() {
                 });
                 s.update_card = true;
             }),
+            ("jobs", |s| {
+                let a = s.store.job_start("Downloading \u{201c}Humanity now has a fully reusable rocket\u{201d}");
+                s.store.job_update(a, None, 0.42);
+                let b = s.store.job_start("Getting the video from instagram.com");
+                s.store.job_finish(b, Some("Couldn't download the video: this post needs you to be signed in. Kept the frame with a link instead.".into()));
+            }),
             ("update-installing", |s| {
                 s.update = UpdateState::Installing;
                 s.update_progress = 0.62;

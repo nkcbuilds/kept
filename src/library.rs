@@ -1058,6 +1058,19 @@ pub struct StoreInner {
     /// Incremented whenever media workers restart (e.g. switching libraries) so stale
     /// background workers and hash-backfill threads exit immediately.
     generation: AtomicU64,
+    /// Downloads running in the background (videos through yt-dlp), for the window to show.
+    jobs: Mutex<Vec<Job>>,
+    next_job: AtomicU64,
+}
+
+/// A background download the window shows while it runs (and briefly if it fails).
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: u64,
+    pub label: String,
+    /// 0 to 1.
+    pub progress: f32,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1073,7 +1086,69 @@ impl Store {
             media_done: Mutex::new(None),
             ui_context: Mutex::new(UiContext::default()),
             generation: AtomicU64::new(0),
+            jobs: Mutex::new(Vec::new()),
+            next_job: AtomicU64::new(1),
         }))
+    }
+
+    /// Tell the window something changed without marking the library for saving.
+    fn ping(&self) {
+        if let Some(n) = self.0.notify.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            n();
+        }
+    }
+
+    pub fn jobs(&self) -> Vec<Job> {
+        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn job_start(&self, label: &str) -> u64 {
+        let id = self.0.next_job.fetch_add(1, Ordering::Relaxed);
+        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Job { id, label: label.to_string(), progress: 0.0, error: None });
+        self.ping();
+        id
+    }
+
+    /// Update a job's label and progress; the window hears about whole-percent changes.
+    pub fn job_update(&self, id: u64, label: Option<&str>, progress: f32) {
+        let tell = {
+            let mut jobs = self.0.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(j) = jobs.iter_mut().find(|j| j.id == id) else { return };
+            let renamed = label.is_some_and(|l| l != j.label);
+            if let Some(l) = label {
+                j.label = l.to_string();
+            }
+            let step = (progress * 100.0) as i32 != (j.progress * 100.0) as i32;
+            j.progress = progress.clamp(0.0, 1.0);
+            renamed || step
+        };
+        if tell {
+            self.ping();
+        }
+    }
+
+    /// A job ended. A failure stays on screen a few seconds so it can be read.
+    pub fn job_finish(&self, id: u64, error: Option<String>) {
+        let failed = error.is_some();
+        {
+            let mut jobs = self.0.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if failed {
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    j.error = error;
+                }
+            } else {
+                jobs.retain(|j| j.id != id);
+            }
+        }
+        self.ping();
+        if failed {
+            let store = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                store.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
+                store.ping();
+            });
+        }
     }
 
     pub fn bump_generation(&self) -> u64 {

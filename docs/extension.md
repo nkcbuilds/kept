@@ -37,7 +37,15 @@ unpacked extensions without it.
   and sticky headers appear once).
 - **Save a whole board.** Pick images and videos on the page, filtered by size. **Load more**
   keeps scrolling for you, so a whole Pinterest board, feed or search result can be saved at once.
-- **Streaming video** that can't be downloaded saves the current frame with a link back to it.
+- **Videos that stream** (X, YouTube, Instagram, TikTok, Vimeo and most other sites) are
+  downloaded by Kept with [yt-dlp](https://github.com/yt-dlp/yt-dlp), at the best quality,
+  with the video and audio joined by ffmpeg into one MP4. Save, right-click or Alt+right-click
+  the video, or right-click a page and choose **Download video from this page**. A pill in
+  Kept's window shows the progress. The site's cookies go along so posts you can see signed
+  in work too; they stay on your PC and are deleted after the download. If a site can't be
+  downloaded, Kept keeps the frame with a link back to it and says so.
+  The first time, Kept downloads yt-dlp (about 25 MB) into `%LOCALAPPDATA%\Kept\tools`, plus
+  ffmpeg and deno if they aren't already installed, and keeps yt-dlp up to date.
 - **The popup** previews the page and lets you add a name, tags, a collection and a description
   for agents before saving.
 - Toasts show what was saved and where.

@@ -232,24 +232,50 @@ async function saveImage({ srcUrl, pageUrl, title, tabId, extra = {} }) {
   return r;
 }
 
-async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, frame, thumb, extra = {} }) {
+// The site's cookies, for yt-dlp to see what the user sees signed in. Read only when a video is
+// saved, sent only to Kept on this PC, and deleted after the download.
+async function cookiesFor(url) {
+  try {
+    return (await chrome.cookies.getAll({ url })).map((c) => ({ domain: c.domain, path: c.path, secure: c.secure, hostOnly: c.hostOnly, expirationDate: c.expirationDate, name: c.name, value: c.value }));
+  } catch {
+    return [];
+  }
+}
+
+// A video with no file of its own (it streams: X, YouTube, Instagram…): Kept downloads it from
+// its page with yt-dlp, in the background. The frame goes along in case the site can't be read.
+async function savePageVideo({ page, title, tabId, frame, index, extra = {} }) {
+  extra = await withFolder(extra);
+  // The name: X's post text (yt-dlp's X titles lead with the account's name); elsewhere the
+  // clean title yt-dlp reads, rather than the tab's "… - YouTube".
+  const onX = /^https:\/\/([^/]+\.)?(x|twitter)\.com\//.test(page);
+  const r = await save({ kind: 'video', page: true, url: page, pageUrl: page, title: onX ? title : undefined, frame: frame || undefined, index: index || undefined, cookies: await cookiesFor(page), ...extra });
+  await toast(tabId, `Downloading into ${await whereTo(extra)}`, true, { sub: `Video · ${title || 'it appears in Kept when it’s done'}`, thumb: frame && frame.length < 200000 ? frame : '' });
+  return r;
+}
+
+async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, frame, thumb, videoPage, videoIndex, extra = {} }) {
   extra = await withFolder(extra);
   if (srcUrl && /^https?:/.test(srcUrl)) {
     await toast(tabId, 'Downloading video…', true, { sub: title || '', busy: true });
     srcUrl = await bestVideo(srcUrl, pageUrl);
     const r = await save({ kind: 'video', srcUrl, pageUrl, title, ...extra });
     const t = thumb && /^https?:|^data:/.test(thumb) && thumb.length < 200000 ? thumb : '';
-    await toast(tabId, r.reused ? `Already in ${await whereTo(extra)}` : `Saved to ${await whereTo(extra)}`, true, { sub: `Video · ${itemName(r)}`, thumb: t });
+    // Kept downloads the video in the background and adds it when the whole file is in.
+    if (r.pending) await toast(tabId, `Downloading into ${await whereTo(extra)}`, true, { sub: `Video · ${title || 'it appears in Kept when it’s done'}`, thumb: t });
+    else await toast(tabId, r.reused ? `Already in ${await whereTo(extra)}` : `Saved to ${await whereTo(extra)}`, true, { sub: `Video · ${itemName(r)}`, thumb: t });
     return r;
   }
-  // Streaming videos (blob: or MSE sources) can't be downloaded: keep the current
-  // frame with the page link and time, like a bookmark into the video. The page reads
-  // the frame at full resolution when the video's origin allows; otherwise crop a shot.
+  // Streaming videos (blob: or MSE sources) have no file: yt-dlp gets them from their page.
+  // The frame on screen goes along, kept with a link if the site can't be downloaded.
   let screenshot = frame || '';
-  if (!screenshot) {
-    const shot = await captureTab(tab);
-    screenshot = rect ? await cropDataUrl(shot, rect, rect.dpr || 1) : shot;
+  if (!screenshot && tab) {
+    try {
+      const shot = await captureTab(tab);
+      screenshot = rect ? await cropDataUrl(shot, rect, rect.dpr || 1) : shot;
+    } catch {}
   }
+  if (videoPage || pageUrl) return savePageVideo({ page: videoPage || pageUrl, title, tabId, frame: screenshot, index: videoIndex, extra });
   let url = pageUrl;
   if (rect && rect.time > 1 && /youtube\.com\/watch/.test(pageUrl)) {
     const u = new URL(pageUrl);
@@ -499,6 +525,7 @@ async function doBuildMenus() {
   }
   add('link', 'Save link as bookmark', ['link']);
   add('page', 'Save page', ['page']);
+  add('pagevideo', 'Download video from this page', ['page', 'video']);
   add('selection', 'Save selection as a note', ['selection']);
   if (folders.length) {
     add('selection|to', 'Save selection to collection', ['selection']);
@@ -576,6 +603,7 @@ async function run(kind, tab, info = {}, extra = {}) {
   if (kind === 'link') return saveBookmark(info.linkUrl, tab, extra);
   if (kind === 'selection') return saveNote(info.selectionText || '', tab, extra);
   if (kind === 'page') return savePage(tab, extra);
+  if (kind === 'pagevideo') return savePageVideo({ page: tab.url, title: tab.title, tabId: tab.id, extra });
   if (kind === 'bookmark') return saveBookmark(tab.url, tab, extra);
   if (kind === 'region') return startRegion(tab, extra);
   if (kind === 'visible') return captureVisible(tab, extra);

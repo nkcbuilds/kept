@@ -67,6 +67,17 @@
     return u && !u.startsWith('data:image/svg') ? abs(u) : '';
   }
 
+  // ---------- X (Twitter) ----------
+  const onX = () => /(^|\.)(x|twitter)\.com$/.test(location.hostname);
+  // The post a video or picture belongs to, and its text, for the saved item's link and name.
+  function xPost(el) {
+    const art = el && el.closest && el.closest('article');
+    if (!art) return null;
+    const link = [...art.querySelectorAll('a[href*="/status/"]')].find((a) => a.querySelector('time')) || art.querySelector('a[href*="/status/"]');
+    const text = (art.querySelector('[data-testid="tweetText"]') || {}).textContent || '';
+    return { url: link ? link.href.replace(/\/(photo|video|analytics)\/\d+$/, '') : '', text: text.trim() };
+  }
+
   // ---------- videos ----------
   let pageUrls = null;
   let pageAt = 0;
@@ -348,6 +359,11 @@
     return `Image${dims}`;
   }
   function titleOf(el) {
+    const post = onX() && xPost(el);
+    if (post && post.text) return post.text.replace(/\s+/g, ' ').slice(0, 160);
+    // A post's own page is titled 'Name on X: "the text" / X'.
+    const t = onX() && /^(.+?) on X: [“"]([\s\S]*)[”"] \/ X$/.exec(document.title);
+    if (t) return t[2].replace(/\s*https:\/\/t\.co\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 160) || t[1];
     const own = el && (el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('aria-label'));
     if (own) return own.slice(0, 160);
     const card = el && cardOf(el);
@@ -360,8 +376,25 @@
     return { x: r.left, y: r.top, w: r.width, h: r.height, dpr: window.devicePixelRatio || 1, time: el.currentTime || 0 };
   }
   // The message the service worker saves from.
+  // The page a streaming video lives on, for yt-dlp: X's post, else the post the card links
+  // to (a feed of videos), else this page.
+  function videoPage(el) {
+    const post = onX() && xPost(el);
+    if (post && post.url) return post.url;
+    const a = el.closest('a[href]') || (cardOf(el) && cardOf(el).matches('a[href]') ? cardOf(el) : null);
+    if (a && /^https?:/.test(a.href) && a.href.split('#')[0] !== location.href.split('#')[0]) return a.href;
+    return location.href;
+  }
   function request(d) {
-    const base = { pageUrl: location.href, title: titleOf(d.el), rect: viewRect(d.el) };
+    const post = onX() && xPost(d.el);
+    const base = { pageUrl: (post && post.url) || location.href, title: titleOf(d.el), rect: viewRect(d.el) };
+    if (d.kind === 'video' && !d.src) {
+      // A post with several videos: which one (yt-dlp counts them from 1).
+      const art = onX() && d.el.closest('article');
+      const all = art ? [...art.querySelectorAll('video')] : [];
+      const videoIndex = all.length > 1 ? all.indexOf(d.el) + 1 : 0;
+      return { ...base, mediaType: 'video', srcUrl: '', videoPage: videoPage(d.el), videoIndex, frame: frameOf(d.el) };
+    }
     if (d.kind === 'video') return { ...base, mediaType: 'video', srcUrl: d.src, frame: d.src ? '' : frameOf(d.el), thumb: d.poster };
     if (d.kind === 'svg') return { ...base, mediaType: 'image', srcUrl: svgData(d.el) };
     if (d.kind === 'canvas') {
@@ -410,5 +443,5 @@
     return out;
   }
 
-  globalThis.KEPT_RESOLVE = { warm, at, describe, request, label, pageMedia, imgSrc, cardOf, titleOf, viewRect };
+  globalThis.KEPT_RESOLVE = { onX, warm, at, describe, request, label, pageMedia, imgSrc, cardOf, titleOf, viewRect };
 })();

@@ -713,6 +713,18 @@ fn save(store: &Store, req: &Req) -> R {
     let inline = !store.has_media_workers();
     let dup_before = store.lock().dup_hits;
     let id = match kind {
+        // A video with no file of its own (it streams): yt-dlp gets it from the page.
+        "video" if b["page"].as_bool() == Some(true) => {
+            let page = b["url"].as_str().or(b["pageUrl"].as_str()).unwrap_or("").trim().to_string();
+            if !(page.starts_with("http://") || page.starts_with("https://")) {
+                return Err(bad("an http(s) page url is required"));
+            }
+            let cookies = b["cookies"].as_array().cloned().unwrap_or_default();
+            let frame = b["frame"].as_str().and_then(b64_decode);
+            let index = b["index"].as_u64().filter(|&n| n > 0).map(|n| n as u32);
+            ops::save_page_video(store, &page, index, cookies, frame, &opts);
+            return Ok(Reply::Json(json!({ "ok": true, "pending": true, "item": Value::Null })));
+        }
         "image" | "video" | "file" => {
             if let Some(data) = b["data"].as_str().filter(|d| !d.is_empty()) {
                 let bytes = b64_decode(data).ok_or_else(|| bad("bad base64 data"))?;
@@ -726,6 +738,17 @@ fn save(store: &Store, req: &Req) -> R {
                 }
                 id
             } else if let Some(src) = b["srcUrl"].as_str().filter(|s| !s.is_empty()) {
+                // A video from the extension can take minutes to download: answer at once and
+                // let it land in the library when it's done.
+                if kind == "video" && from_ext && !inline && b["wait"].as_bool() != Some(true) {
+                    let (store, src, opts) = (store.clone(), src.to_string(), opts.clone());
+                    std::thread::spawn(move || {
+                        if let Err(e) = ops::save_url(&store, &src, Some(&opts.url), &opts) {
+                            eprintln!("kept: couldn't download the video {src}: {e}");
+                        }
+                    });
+                    return Ok(Reply::Json(json!({ "ok": true, "pending": true, "item": Value::Null })));
+                }
                 let id = ops::save_url(store, src, Some(&opts.url), &opts).map_err(bad)?;
                 if inline {
                     crate::media::process(store, &id);

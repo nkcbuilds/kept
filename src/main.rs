@@ -24,6 +24,7 @@ mod ops;
 mod plugins;
 mod psdread;
 mod upgrade;
+mod tools;
 mod server;
 mod settings;
 mod tray;

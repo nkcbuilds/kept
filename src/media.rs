@@ -701,8 +701,11 @@ pub fn ffmpeg() -> Option<PathBuf> {
                 hide_window(&mut c);
                 c.output().map(|o| o.status.success()).unwrap_or(false)
             };
-            let name = PathBuf::from("ffmpeg");
-            ok(&name).then_some(name)
+            // Kept's tools folder, PATH or winget (tools::find), else a bare `ffmpeg`.
+            crate::tools::find("ffmpeg").filter(|p| ok(p)).or_else(|| {
+                let name = PathBuf::from("ffmpeg");
+                ok(&name).then_some(name)
+            })
         })
         .clone()
 }
