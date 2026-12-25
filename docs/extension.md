@@ -12,6 +12,11 @@ Save images, video, links and whole pages into Kept straight from Chrome, Edge, 
 3. Keep Kept running; sitting in the tray is enough. The popup shows your library's name when
    it's connected.
 
+When Kept updates, it updates the files in that folder and the extension reloads itself into
+the new version within a few minutes (or at once, the next time you save something). Tabs that
+are already open keep working without a refresh. Leave Developer mode on: Chrome turns off
+unpacked extensions without it.
+
 ## What it does
 
 - **It finds the real file.** Sites wrap images and videos in links and overlays, load them

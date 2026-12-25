@@ -2,8 +2,39 @@
 // instant save, the drag-to-save dock, area capture, full-page scrolling, the batch image
 // picker and toasts. All of Kept's UI lives in one shadow root so pages can't restyle it.
 (() => {
-  if (window.__keptLoaded) return;
+  // After the extension reloads (an update), the copy already in this page is cut off from
+  // it. The new copy takes over: the old one removes its UI and stops listening.
+  if (window.__keptLoaded && window.__keptAlive && window.__keptAlive()) return;
+  try {
+    if (window.__keptTeardown) window.__keptTeardown();
+  } catch {}
+  for (const n of document.querySelectorAll('kept-ui')) n.remove();
   window.__keptLoaded = true;
+  const runtime = chrome.runtime;
+  const alive = () => {
+    try {
+      return !!runtime.id;
+    } catch {
+      return false;
+    }
+  };
+  window.__keptAlive = alive;
+  // Page listeners, kept so a teardown can take them all off again.
+  const listeners = [];
+  const on = (target, type, fn, opts) => {
+    const wrapped = (e) => {
+      if (!alive()) return teardown();
+      return fn(e);
+    };
+    target.addEventListener(type, wrapped, opts);
+    listeners.push([target, type, wrapped, opts]);
+  };
+  function teardown() {
+    for (const [t, type, fn, opts] of listeners.splice(0)) t.removeEventListener(type, fn, opts);
+    if (host) host.remove();
+    host = null;
+  }
+  window.__keptTeardown = teardown;
   const { ICON, tile } = globalThis.KEPT_UI;
   const R = globalThis.KEPT_RESOLVE;
 
@@ -139,7 +170,7 @@
 
   // ---------- last right-clicked element; Alt+right-click saves at once ----------
   let lastPoint = null;
-  document.addEventListener(
+  on(document, 
     'contextmenu',
     (e) => {
       lastPoint = { x: e.clientX, y: e.clientY };
@@ -250,7 +281,7 @@
       requestAnimationFrame(probe);
     }
   };
-  document.addEventListener(
+  on(document, 
     'mousemove',
     (e) => {
       px = e.clientX;
@@ -259,11 +290,11 @@
     },
     { passive: true, capture: true },
   );
-  document.addEventListener('mouseleave', () => {
+  on(document, 'mouseleave', () => {
     px = -1;
     hideHover();
   });
-  window.addEventListener(
+  on(window, 
     'scroll',
     () => {
       if (menu) closeMenu();
@@ -415,7 +446,7 @@
     d.classList.remove('show');
     setTimeout(() => d.remove(), 200);
   }
-  document.addEventListener(
+  on(document, 
     'dragstart',
     (e) => {
       if (!opts.dragDock) return;
@@ -431,7 +462,7 @@
     },
     true,
   );
-  document.addEventListener('dragend', () => setTimeout(closeDock, 60), true);
+  on(document, 'dragend', () => setTimeout(closeDock, 60), true);
 
   // ---------- area capture ----------
   let region = null;

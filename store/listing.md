@@ -63,6 +63,7 @@ Save images, videos, links, page screenshots and notes from web pages into the u
 | `contextMenus` | Adds Save to Kept, Pick an element, the capture commands and Save to collection to the right-click menu. |
 | `activeTab` | Captures a screenshot of the tab when the user asks to capture an area, an element, the visible page or the full page. |
 | `scripting` | Adds the extension's script to a tab that was open before the extension was installed, when the user starts the element picker, area capture or batch picker there. |
+| `alarms` | Checks every few minutes whether the extension has been updated, to reload into the new version. |
 | `storage` | Remembers the user's settings (Save button on or off, Alt + right-click, default collection) and the collection last used. |
 | Host permission `<all_urls>` | The Save button, right-click saving and the element picker work on any site the user chooses to save from. Downloading the original image or video needs the user's access to the site that hosts it, and saving goes to the Kept app at http://127.0.0.1. |
 

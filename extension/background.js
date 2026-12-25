@@ -7,6 +7,7 @@ const PORTS = [47821, 47822, 47823, 47824, 47825];
 let apiBase = null;
 
 async function findApi() {
+  checkForNewVersion();
   if (apiBase) {
     try {
       const r = await fetch(apiBase + '/ping', { cache: 'no-store' });
@@ -512,8 +513,57 @@ async function doBuildMenus() {
   add('batch', 'Save images and videos on this page…', media);
 }
 
-chrome.runtime.onInstalled.addListener(buildMenus);
-chrome.runtime.onStartup.addListener(buildMenus);
+chrome.runtime.onInstalled.addListener((details) => {
+  buildMenus();
+  // Tabs that were open before this version loaded get its content script now, instead of
+  // after a refresh; the old copy in them steps aside (content.js).
+  if (details.reason === 'install' || details.reason === 'update') injectOpenTabs();
+});
+chrome.runtime.onStartup.addListener(() => {
+  buildMenus();
+  checkForNewVersion();
+});
+
+async function injectOpenTabs() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+  } catch {}
+  for (const t of tabs) {
+    chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['glyphs.js', 'resolve.js', 'content.js'] }).catch(() => {});
+  }
+}
+
+// ---------- reloading itself after an update ----------
+// Kept's installer and updater replace this folder's files, but Chrome keeps running the
+// version it loaded until the extension is reloaded. Chrome reads an unpacked extension's
+// files from disk, so a newer manifest there means an update landed: wait for the copy to
+// finish, check again, then reload into it.
+let reloading = false;
+async function diskVersion() {
+  try {
+    const r = await fetch(chrome.runtime.getURL('manifest.json') + '?t=' + Date.now(), { cache: 'no-store' });
+    return (await r.json()).version || null;
+  } catch {
+    return null; // mid-copy, or packed: nothing to do
+  }
+}
+async function checkForNewVersion() {
+  if (reloading) return;
+  const running = chrome.runtime.getManifest().version;
+  const first = await diskVersion();
+  if (!first || first === running) return;
+  reloading = true;
+  await sleep(4000);
+  const settled = await diskVersion();
+  if (settled && settled === first && settled !== running) chrome.runtime.reload();
+  else reloading = false;
+}
+chrome.alarms.create('kept-version', { periodInMinutes: 10 });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === 'kept-version') checkForNewVersion();
+});
+checkForNewVersion();
 
 async function run(kind, tab, info = {}, extra = {}) {
   if (kind === 'smart') return saveSmart(tab, info, extra);
