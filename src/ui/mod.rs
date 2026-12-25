@@ -236,11 +236,18 @@ pub struct State {
     pub login: Option<bool>,
     pub plugins: Vec<crate::plugins::Plugin>,
     pub update: UpdateState,
+    /// The update card in the corner: open when a new release turns up, until Later or ×.
+    pub update_card: bool,
     /// Global shortcuts registered with Windows, to take back when they're turned off.
     pub shortcut_ids: Vec<rune::ShortcutId>,
 }
 
 impl State {
+    /// A new release is waiting to be installed or restarted into.
+    pub fn update_pending(&self) -> bool {
+        matches!(self.update, UpdateState::Available(_) | UpdateState::Ready(_))
+    }
+
     fn new(store: Store) -> State {
         let settings = Settings::load();
         let layout = Layout::from_id(&settings.layout);
@@ -289,6 +296,7 @@ impl State {
             login: None,
             plugins: crate::plugins::list(),
             update: UpdateState::Idle,
+            update_card: false,
             shortcut_ids: Vec::new(),
         };
         s.rev = s.store.lock().rev;
@@ -896,6 +904,43 @@ pub fn run() {
             }),
             ("ql-audio", |s| scene_quick(s, |it| it.kind == Kind::Audio)),
             ("ql-pdf", |s| scene_quick(s, |it| it.ext == "pdf")),
+            ("update", |s| {
+                s.update = UpdateState::Available(crate::install::Release {
+                    version: "0.4.0".into(),
+                    notes: "Save the real file under the pointer, pick any element on a page, and large thumbnails by default.\n\nMore in the release notes.".into(),
+                    url: "https://github.com/nkcbuilds/kept/releases".into(),
+                    asset: None,
+                });
+                s.update_card = true;
+            }),
+            ("update-ready", |s| {
+                s.update = UpdateState::Ready("0.4.0".into());
+                s.update_card = true;
+            }),
+            // The real check (and install) against KEPT_UPDATE_FEED, to test the updater end to
+            // end from a copy of kept.exe.
+            ("update-live", |s| {
+                s.update = match crate::install::check() {
+                    Ok(Some(rel)) => UpdateState::Available(rel),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(e),
+                };
+                s.update_card = true;
+            }),
+            ("update-apply", |s| {
+                s.update = match crate::install::check() {
+                    Ok(Some(rel)) => match crate::install::apply(&rel) {
+                        Ok(()) => UpdateState::Ready(rel.version),
+                        Err(e) => UpdateState::Failed(e),
+                    },
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(e),
+                };
+                s.update_card = true;
+            }),
+            ("update-dot", |s| {
+                s.update = UpdateState::Available(crate::install::Release { version: "0.4.0".into(), notes: String::new(), url: String::new(), asset: None });
+            }),
             ("folder", |s| {
                 let id = s.store.lock().data.folders.iter().find(|f| f.name == "Websites").map(|f| f.id.clone());
                 if let Some(id) = id {
@@ -930,6 +975,12 @@ pub fn run() {
                 actions::register_shortcuts(s, &h);
             }
             actions::maybe_check_updates(s);
+        });
+        // Kept lives in the tray for days, so it looks again every few hours.
+        let h = handle.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            h.update(|s: &mut State, _| actions::maybe_check_updates(s));
         });
         let h = handle.clone();
         std::thread::spawn(move || {

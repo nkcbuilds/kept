@@ -189,9 +189,18 @@ pub fn sidebar(s: &State, cx: &mut Cx<State>, counts: &Counts) -> El {
                 .child(el().size(7.0, 7.0).radius(4.0).fill(if port > 0 { th::ok() } else { th::faint() }))
                 .on_press(|s: &mut State| s.modal = Some(Modal::Settings { tab: super::tab::EXTENSION })),
         )
-        .child(icon_btn("open-settings", &ic::SETTINGS, "Settings, extension & agents", false, |s: &mut State, _| {
-            s.modal = Some(Modal::Settings { tab: super::tab::GENERAL })
-        }));
+        .child({
+            // A dot on the gear while an update waits; it opens straight to About then.
+            let pending = s.update_pending();
+            let b = icon_btn("open-settings", &ic::SETTINGS, if pending { "Settings · an update is ready" } else { "Settings, extension & agents" }, false, move |s: &mut State, _| {
+                s.modal = Some(Modal::Settings { tab: if s.update_pending() { super::tab::ABOUT } else { super::tab::GENERAL } })
+            });
+            if pending {
+                b.child(el().absolute(18.0, 4.0).size(8.0, 8.0).radius(4.0).fill(th::accent()).border(1.5, th::bg()).inert())
+            } else {
+                b
+            }
+        });
 
     col()
         .key("sidebar")

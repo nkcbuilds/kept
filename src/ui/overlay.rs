@@ -26,6 +26,10 @@ pub fn layers(s: &State, cx: &mut Cx<State>) -> Vec<El> {
     if let Some(m) = &s.modal {
         out.push(modal(s, m));
     }
+    // Out of the way while a dialog is open; it's back when the dialog closes.
+    if s.update_card && s.modal.is_none() && !matches!(s.update, super::UpdateState::Idle | super::UpdateState::Checking | super::UpdateState::UpToDate) {
+        out.push(update_card(s));
+    }
     if let Some(req) = &s.menu {
         menu(req, &mut out);
     }
@@ -831,7 +835,13 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .cursor(Cursor::Pointer)
                 .fill(if on { th::white() } else { Color::TRANSPARENT })
                 .hover_fill(if on { th::white() } else { th::hover() })
-                .child(text(t.to_string()).font(th::SMALL_M).color(if on { th::black() } else { th::text() }))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(text(t.to_string()).font(th::SMALL_M).color(if on { th::black() } else { th::text() }))
+                        .children((i == super::tab::ABOUT as usize && s.update_pending()).then(|| el().size(6.0, 6.0).radius(3.0).fill(th::accent()))),
+                )
                 .on_press(move |s: &mut State| s.modal = Some(Modal::Settings { tab: i as u8 })),
         );
     }
@@ -1175,7 +1185,7 @@ fn about_tab(s: &State) -> El {
             ),
             _ => None,
         })
-        .child(switch_row("set-updates", "Check for updates automatically", "Once a day Kept asks GitHub whether there's a new release. Nothing is installed without you.", s.settings.check_updates, true, |s: &mut State, _| {
+        .child(switch_row("set-updates", "Check for updates automatically", "Kept asks GitHub for a new release when it starts and every few hours, and tells you when there is one. Nothing is installed without you.", s.settings.check_updates, true, |s: &mut State, _| {
             s.settings.check_updates = !s.settings.check_updates;
             s.save_settings();
         }))
@@ -1211,6 +1221,106 @@ static KEPT_MARK: rune::Icon = rune::Icon {
     view: 64.0,
     body: r##"<defs><linearGradient id="km" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd23f"/><stop offset="1" stop-color="#ff9f0a"/></linearGradient></defs><rect width="64" height="64" rx="14.5" fill="url(#km)"/><g fill="#1b1b1b"><path d="M15 12h12a3 3 0 0 1 3 3v37l-9-5.6-9 5.6V15a3 3 0 0 1 3-3Z"/><rect x="33" y="12" width="19" height="16" rx="3"/><rect x="33" y="31" width="19" height="21" rx="3"/></g>"##,
 };
+
+/// The card that says a new Kept is out, in the corner by the settings button: update now or
+/// later. It follows the update through downloading to "Restart now".
+fn update_card(s: &State) -> El {
+    use super::UpdateState as U;
+    let current = env!("CARGO_PKG_VERSION");
+    let (title, sub) = match &s.update {
+        U::Available(r) => (format!("Kept {} is available", r.version), format!("You have {current}. Updating takes a few seconds.")),
+        U::Installing => ("Downloading the update…".to_string(), "Keep working; Kept tells you when it's ready.".to_string()),
+        U::Ready(v) => (format!("Kept {v} is ready"), "Restart Kept to start using it.".to_string()),
+        U::Failed(e) => ("Couldn't update".to_string(), e.clone()),
+        _ => (String::new(), String::new()),
+    };
+    // The first paragraph of the release notes, as a taste of what's new.
+    let notes = match &s.update {
+        U::Available(r) => r.notes.split("\n\n").map(str::trim).find(|p| !p.is_empty() && !p.starts_with('#')).map(|p| p.replace('\n', " ")).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let url = match &s.update {
+        U::Available(r) => r.url.clone(),
+        _ => String::new(),
+    };
+    let buttons: Vec<El> = match &s.update {
+        U::Available(_) => vec![
+            button("upd-later", "Later", false, |s: &mut State, _| actions::later_update(s)),
+            button("upd-now", "Update now", true, |s: &mut State, _| actions::install_update(s)),
+        ],
+        U::Ready(_) => vec![
+            button("upd-later", "Later", false, |s: &mut State, _| s.update_card = false),
+            button("upd-restart-now", "Restart now", true, |_: &mut State, tx: &mut Tx| {
+                crate::install::relaunch();
+                tx.quit();
+            }),
+        ],
+        U::Failed(_) => vec![
+            button("upd-close", "Close", false, |s: &mut State, _| s.update_card = false),
+            button("upd-retry", "Try again", true, |s: &mut State, _| actions::check_updates(s, true)),
+        ],
+        _ => vec![],
+    };
+    let close = el()
+        .key("upd-x")
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .role("button")
+        .label("Close")
+        .cursor(Cursor::Pointer)
+        .hover_fill(th::field())
+        .child(icon(&ic::G_X, 11.0).color(th::muted()))
+        .on_press(|s: &mut State| {
+            if matches!(s.update, super::UpdateState::Available(_)) {
+                actions::later_update(s);
+            } else {
+                s.update_card = false;
+            }
+        });
+    let busy = matches!(s.update, U::Installing);
+    col()
+        .key("update-card")
+        .pin(Some(14.0), None, None, Some(62.0))
+        .w(316.0)
+        .padding(14.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(th::raised())
+        .border(1.0, th::line_strong())
+        .shadow(10.0, 32.0, Color::srgba(0x000000a6))
+        .child(
+            row()
+                .w_full()
+                .gap(11.0)
+                .items_start()
+                .child(el().size(34.0, 34.0).child(icon(&KEPT_MARK, 34.0)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(title).font(th::BODY_M).color(th::text()).wrap())
+                        .child(text(sub).font(th::SMALL.lh(17.0)).color(th::muted()).wrap()),
+                )
+                .child(close),
+        )
+        .children((!notes.is_empty()).then(|| {
+            let shown: String = if notes.chars().count() > 150 { format!("{}…", notes.chars().take(148).collect::<String>().trim_end()) } else { notes };
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text(shown).font(th::SMALL.lh(18.0)).color(th::text()).wrap())
+                .children((!url.is_empty()).then(|| {
+                    text("What's new").font(th::SMALL_M).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url(&url);
+                    })
+                }))
+        }))
+        .children(busy.then(|| el().w_full().h(4.0).radius(2.0).fill(th::field()).child(el().w(120.0).h(4.0).radius(2.0).fill(th::accent()))))
+        .children((!buttons.is_empty()).then(|| row().w_full().gap(8.0).justify_end().children(buttons)))
+}
 
 fn toasts(s: &State) -> El {
     let mut c = col().key("toasts").gap(8.0).items_center();

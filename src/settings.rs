@@ -22,10 +22,12 @@ pub struct Settings {
     pub global_shortcuts: bool,
     /// Adding a file that's already in the library files the existing item instead.
     pub skip_duplicates: bool,
-    /// Look for a new release once a day.
+    /// Look for a new release at start and every few hours.
     pub check_updates: bool,
     /// When Kept last looked, in ms since the epoch.
     pub last_update_check: i64,
+    /// A release the user put off with "Later": its card doesn't pop up again (the dot stays).
+    pub skipped_update: String,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             skip_duplicates: true,
             check_updates: true,
             last_update_check: 0,
+            skipped_update: String::new(),
         }
     }
 }

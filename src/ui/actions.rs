@@ -1198,13 +1198,25 @@ pub fn unregister_shortcuts(s: &mut State, h: &rune::AppHandle<State>) {
     }
 }
 
-/// Once a day, quietly look for a new release.
+/// Look for a new release at start and every few hours, at most once an hour, unless one has
+/// already been found.
 pub fn maybe_check_updates(s: &mut State) {
-    let day = 24 * 3600 * 1000;
-    if !s.settings.check_updates || crate::library::now_ms() - s.settings.last_update_check < day {
+    let hour = 3600 * 1000;
+    let busy = matches!(s.update, UpdateState::Checking | UpdateState::Available(_) | UpdateState::Installing | UpdateState::Ready(_));
+    if !s.settings.check_updates || busy || crate::library::now_ms() - s.settings.last_update_check < hour {
         return;
     }
     check_updates(s, false);
+}
+
+/// The update card's Later and ×: this release won't pop up again, but the dot on the
+/// settings button stays until it's installed.
+pub fn later_update(s: &mut State) {
+    s.update_card = false;
+    if let UpdateState::Available(rel) = &s.update {
+        s.settings.skipped_update = rel.version.clone();
+        s.save_settings();
+    }
 }
 
 pub fn check_updates(s: &mut State, tell: bool) {
@@ -1217,7 +1229,11 @@ pub fn check_updates(s: &mut State, tell: bool) {
         h.update(move |s: &mut State, tx| {
             s.update = match r {
                 Ok(Some(rel)) => {
-                    s.toast(format!("Kept {} is available: Settings › About", rel.version), tx);
+                    // A background check pops the card up, unless this release was put off. When
+                    // the user asked, the About tab they're looking at shows it already.
+                    if !tell && rel.version != s.settings.skipped_update {
+                        s.update_card = true;
+                    }
                     UpdateState::Available(rel)
                 }
                 Ok(None) => {
