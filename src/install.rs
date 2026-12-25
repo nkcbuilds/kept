@@ -267,13 +267,35 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Download a release and put its files in place of this copy's. Kept runs the new version
 /// from its next start.
 pub fn apply(rel: &Release) -> Result<(), String> {
+    apply_with_progress(rel, |_| {})
+}
+
+/// [`apply`], telling `progress` how much of the download has arrived (0 to 1) as it goes.
+pub fn apply_with_progress(rel: &Release, progress: impl Fn(f32)) -> Result<(), String> {
     if is_dev_build() {
         return Err("Development builds don't update themselves. Install Kept to get updates.".into());
     }
     let url = rel.asset.as_deref().ok_or("This release has no Windows download.")?;
     let resp = ureq::get(url).set("User-Agent", "Kept-Updater").timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0);
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut told = -1i32;
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(t) = total {
+            let pct = (bytes.len() as f64 * 100.0 / t as f64) as i32;
+            if pct != told {
+                told = pct;
+                progress((pct as f32 / 100.0).min(1.0));
+            }
+        }
+    }
     let stage = std::env::temp_dir().join(format!("kept-update-{}", rel.version));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -315,15 +337,28 @@ pub fn apply(rel: &Release) -> Result<(), String> {
 /// Start the (new) Kept a moment after this one quits (a second Kept would only hand over
 /// to this one).
 pub fn relaunch() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = shell_later(&format!("start \"\" \"{}\"", exe.display()));
-    }
+    // `kept.exe` in this folder, not the running file: after an update that one is kept.old.exe.
+    start_after_exit(&exe_dir().join("kept.exe"));
 }
 
-/// Start the installed copy a moment after this one quits.
+/// Start the installed copy once this one has quit.
 pub fn relaunch_installed() {
-    let exe = install_dir().join("kept.exe");
-    let _ = shell_later(&format!("start \"\" \"{}\"", exe.display()));
+    start_after_exit(&install_dir().join("kept.exe"));
+}
+
+/// Start `exe` as soon as this process has exited (up to 30 s), so the new Kept never finds the
+/// old one still running and steps aside for it.
+fn start_after_exit(exe: &Path) {
+    let pid = std::process::id();
+    let path = exe.display().to_string().replace('\'', "''");
+    let script = format!("Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'");
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    hide(&mut c);
+    if c.spawn().is_err() {
+        // No PowerShell: the old way, a short pause then start.
+        let _ = shell_later(&format!("start \"\" \"{}\"", exe.display()));
+    }
 }
 
 #[cfg(test)]

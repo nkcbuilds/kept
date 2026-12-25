@@ -295,6 +295,8 @@ pub struct State {
     pub update: UpdateState,
     /// The update card in the corner: open when a new release turns up, until Later or ×.
     pub update_card: bool,
+    /// How much of an update's download has arrived, 0 to 1.
+    pub update_progress: f32,
     /// Global shortcuts registered with Windows, to take back when they're turned off.
     pub shortcut_ids: Vec<rune::ShortcutId>,
 }
@@ -354,6 +356,7 @@ impl State {
             plugins: crate::plugins::list(),
             update: UpdateState::Idle,
             update_card: false,
+            update_progress: 0.0,
             shortcut_ids: Vec::new(),
         };
         s.rev = s.store.lock().rev;
@@ -972,10 +975,15 @@ pub fn run() {
             ("update", |s| {
                 s.update = UpdateState::Available(crate::install::Release {
                     version: "0.4.0".into(),
-                    notes: "Save the real file under the pointer, pick any element on a page, and large thumbnails by default.\n\nMore in the release notes.".into(),
+                    notes: "Smooth zoom in Quick Look, with the original loaded ahead so it's sharp at once.\n\nGet full-size version: right-click a picture or video saved small to download the original into the same item.\n\nThe browser extension reloads itself when Kept updates it.".into(),
                     url: "https://github.com/nkcbuilds/kept/releases".into(),
                     asset: None,
                 });
+                s.update_card = true;
+            }),
+            ("update-installing", |s| {
+                s.update = UpdateState::Installing;
+                s.update_progress = 0.62;
                 s.update_card = true;
             }),
             ("update-ready", |s| {

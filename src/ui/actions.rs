@@ -1331,13 +1331,26 @@ pub fn install_update(s: &mut State) {
     let UpdateState::Available(rel) = s.update.clone() else { return };
     let Some(h) = s.handle.clone() else { return };
     s.update = UpdateState::Installing;
+    s.update_progress = 0.0;
     std::thread::spawn(move || {
-        let r = crate::install::apply(&rel);
-        h.update(move |s: &mut State, _| {
-            s.update = match r {
-                Ok(()) => UpdateState::Ready(rel.version.clone()),
-                Err(e) => UpdateState::Failed(e),
-            };
+        let hp = h.clone();
+        let r = crate::install::apply_with_progress(&rel, move |p| {
+            hp.update(move |s: &mut State, _| s.update_progress = p);
+        });
+        h.update(move |s: &mut State, tx| {
+            match r {
+                // Installed: restart into it straight away (the library is saved on the way out).
+                Ok(()) => {
+                    s.update = UpdateState::Ready(rel.version.clone());
+                    s.store.save_now();
+                    crate::install::relaunch();
+                    tx.quit();
+                }
+                Err(e) => {
+                    s.update = UpdateState::Failed(e);
+                    s.update_card = true;
+                }
+            }
         });
     });
 }

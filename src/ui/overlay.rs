@@ -1390,27 +1390,30 @@ static KEPT_MARK: rune::Icon = rune::Icon {
     body: r##"<defs><linearGradient id="km" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd23f"/><stop offset="1" stop-color="#ff9f0a"/></linearGradient></defs><rect width="64" height="64" rx="14.5" fill="url(#km)"/><g fill="#1b1b1b"><path d="M15 12h12a3 3 0 0 1 3 3v37l-9-5.6-9 5.6V15a3 3 0 0 1 3-3Z"/><rect x="33" y="12" width="19" height="16" rx="3"/><rect x="33" y="31" width="19" height="21" rx="3"/></g>"##,
 };
 
-/// The card that says a new Kept is out, in the corner by the settings button: update now or
-/// later. It follows the update through downloading to "Restart now".
+/// The dialog that says a new Kept is out: update now or later. Update now downloads and
+/// installs it, then Kept restarts by itself into the new version.
 fn update_card(s: &State) -> El {
     use super::UpdateState as U;
     let current = env!("CARGO_PKG_VERSION");
     let (title, sub) = match &s.update {
-        U::Available(r) => (format!("Kept {} is available", r.version), format!("You have {current}. Updating takes a few seconds.")),
-        U::Installing => ("Downloading the update…".to_string(), "Keep working; Kept tells you when it's ready.".to_string()),
-        U::Ready(v) => (format!("Kept {v} is ready"), "Restart Kept to start using it.".to_string()),
+        U::Available(r) => (format!("Kept {} is here", r.version), format!("You have {current}. Updating takes a few seconds, and Kept restarts by itself when it's done.")),
+        U::Installing if s.update_progress >= 0.999 => ("Installing…".to_string(), "Kept restarts by itself in a moment.".to_string()),
+        U::Installing => (format!("Downloading the update… {}%", (s.update_progress * 100.0).round() as i32), "Kept installs it and restarts by itself when it's done.".to_string()),
+        U::Ready(v) => (format!("Kept {v} is installed"), "Kept couldn't restart itself. Restart it to start using the new version.".to_string()),
         U::Failed(e) => ("Couldn't update".to_string(), e.clone()),
         _ => (String::new(), String::new()),
     };
-    // The first paragraph of the release notes, as a taste of what's new.
-    let notes = match &s.update {
-        U::Available(r) => r.notes.split("\n\n").map(str::trim).find(|p| !p.is_empty() && !p.starts_with('#')).map(|p| p.replace('\n', " ")).unwrap_or_default(),
-        _ => String::new(),
+    // What's new: the release notes' paragraphs, without headings.
+    let notes: Vec<String> = match &s.update {
+        U::Available(r) => r.notes.split("\n\n").map(str::trim).filter(|p| !p.is_empty() && !p.starts_with('#')).take(4).map(|p| p.replace('\n', " ")).collect(),
+        _ => Vec::new(),
     };
     let url = match &s.update {
         U::Available(r) => r.url.clone(),
         _ => String::new(),
     };
+    let available = matches!(s.update, U::Available(_));
+    let busy = matches!(s.update, U::Installing);
     let buttons: Vec<El> = match &s.update {
         U::Available(_) => vec![
             button("upd-later", "Later", false, |s: &mut State, _| actions::later_update(s)),
@@ -1418,7 +1421,7 @@ fn update_card(s: &State) -> El {
         ],
         U::Ready(_) => vec![
             button("upd-later", "Later", false, |s: &mut State, _| s.update_card = false),
-            button("upd-restart-now", "Restart now", true, |_: &mut State, tx: &mut Tx| {
+            button("upd-restart-now", "Restart Kept", true, |_: &mut State, tx: &mut Tx| {
                 crate::install::relaunch();
                 tx.quit();
             }),
@@ -1429,65 +1432,69 @@ fn update_card(s: &State) -> El {
         ],
         _ => vec![],
     };
-    let close = el()
-        .key("upd-x")
-        .size(24.0, 24.0)
-        .radius(6.0)
-        .center()
-        .role("button")
-        .label("Close")
-        .cursor(Cursor::Pointer)
-        .hover_fill(th::field())
-        .child(icon(&ic::G_X, 11.0).color(th::muted()))
-        .on_press(|s: &mut State| {
-            if matches!(s.update, super::UpdateState::Available(_)) {
-                actions::later_update(s);
-            } else {
-                s.update_card = false;
+    // Dismissing (×, Esc or a click outside) is "Later"; nothing dismisses it mid-install.
+    let dismiss = |s: &mut State| match s.update {
+        super::UpdateState::Available(_) => actions::later_update(s),
+        super::UpdateState::Installing => {}
+        _ => s.update_card = false,
+    };
+    let notes_el = (!notes.is_empty()).then(|| {
+        let mut c = col().key("upd-notes").w_full().max_h(180.0).gap(8.0).padding(14.0).radius(10.0).fill(th::field());
+        let mut left = 520usize;
+        for n in notes {
+            if left == 0 {
+                break;
             }
-        });
-    let busy = matches!(s.update, U::Installing);
-    col()
-        .key("update-card")
-        .pin(Some(14.0), None, None, Some(62.0))
-        .w(316.0)
-        .padding(14.0)
-        .gap(12.0)
-        .radius(14.0)
-        .fill(th::raised())
-        .border(1.0, th::line_strong())
-        .shadow(10.0, 32.0, Color::srgba(0x000000a6))
+            let shown: String = if n.chars().count() > left { format!("{}…", n.chars().take(left).collect::<String>().trim_end()) } else { n.clone() };
+            left = left.saturating_sub(n.chars().count());
+            c = c.child(text(shown).font(th::SMALL.lh(19.0)).color(th::text()).wrap());
+        }
+        c.scroll(ScrollSpec::default())
+    });
+    let card = col()
+        .key("update-dialog")
+        .w(460.0)
+        .padding(24.0)
+        .gap(18.0)
+        .radius(18.0)
+        .fill(Color::srgb(0x222222))
+        .border(1.0, Color::srgba(0xffffff14))
+        .shadow(24.0, 64.0, Color::srgba(0x000000b3))
+        .modal(true, dismiss)
+        .on_escape(move |s: &mut State, _| dismiss(s))
         .child(
             row()
                 .w_full()
-                .gap(11.0)
+                .gap(14.0)
                 .items_start()
-                .child(el().size(34.0, 34.0).child(icon(&KEPT_MARK, 34.0)))
+                .child(el().size(48.0, 48.0).child(icon(&KEPT_MARK, 48.0)))
                 .child(
                     col()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .gap(2.0)
-                        .child(text(title).font(th::BODY_M).color(th::text()).wrap())
-                        .child(text(sub).font(th::SMALL.lh(17.0)).color(th::muted()).wrap()),
+                        .gap(4.0)
+                        .child(text(title).font(TextStyle::new(17.0, 650.0)).color(th::text()).wrap())
+                        .child(text(sub).font(th::SMALL.lh(18.0)).color(th::muted()).wrap()),
                 )
-                .child(close),
+                .children((!busy).then(|| icon_btn("upd-x", &ic::CLOSE, if available { "Later" } else { "Close" }, false, move |s: &mut State, _| dismiss(s)))),
         )
-        .children((!notes.is_empty()).then(|| {
-            let shown: String = if notes.chars().count() > 150 { format!("{}…", notes.chars().take(148).collect::<String>().trim_end()) } else { notes };
-            col()
+        .children(notes_el)
+        .children(busy.then(|| el().key("upd-progress").w_full().h(4.0).radius(2.0).fill(th::field()).child(el().w((412.0 * s.update_progress.clamp(0.02, 1.0)).round()).h(4.0).radius(2.0).fill(th::accent()))))
+        .children((!buttons.is_empty() || !url.is_empty()).then(|| {
+            row()
                 .w_full()
-                .gap(4.0)
-                .child(text(shown).font(th::SMALL.lh(18.0)).color(th::text()).wrap())
+                .gap(8.0)
+                .items_center()
                 .children((!url.is_empty()).then(|| {
-                    text("What's new").font(th::SMALL_M).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
+                    text("Release notes").font(th::SMALL_M).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
                         let _ = tx.open_url(&url);
                     })
                 }))
-        }))
-        .children(busy.then(|| el().w_full().h(4.0).radius(2.0).fill(th::field()).child(el().w(120.0).h(4.0).radius(2.0).fill(th::accent()))))
-        .children((!buttons.is_empty()).then(|| row().w_full().gap(8.0).justify_end().children(buttons)))
+                .child(el().grow(1.0))
+                .children(buttons)
+        }));
+    full().key("update-scrim").fill(Color::srgba(0x000000b8)).center().child(card)
 }
 
 fn toasts(s: &State) -> El {
