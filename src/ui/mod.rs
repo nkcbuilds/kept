@@ -252,7 +252,8 @@ impl State {
         let mut s = State {
             store,
             rev: 0,
-            thumb: settings.thumb_size.clamp(70.0, 520.0),
+            // 120 was the old default (small); settings that never moved off it start at large.
+            thumb: if settings.thumb_size == 120.0 { 240.0 } else { settings.thumb_size.clamp(70.0, 520.0) },
             show_inspector: settings.show_inspector,
             settings,
             view: View::All,

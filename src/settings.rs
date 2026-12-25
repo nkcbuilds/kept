@@ -33,7 +33,7 @@ impl Default for Settings {
         Settings {
             library: None,
             recent_libraries: Vec::new(),
-            thumb_size: 120.0,
+            thumb_size: 240.0,
             layout: "justified".into(),
             show_inspector: true,
             sort: "added".into(),
