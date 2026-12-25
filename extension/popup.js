@@ -133,9 +133,9 @@ function openOptions() {
   keys.innerHTML = [
     ['Open Kept', 'Alt ⇧ K'],
     ['Save page', 'Alt ⇧ S'],
+    ['Pick an element', 'Alt ⇧ E'],
     ['Capture area', 'Alt ⇧ A'],
-    ['Capture full page', 'Alt ⇧ F'],
-    ['Save an image at once', 'Alt + right-click'],
+    ['Save what’s under the pointer', 'Alt + right-click'],
   ]
     .map(([a, b]) => `<span>${a}</span><kbd>${b}</kbd>`)
     .join('');
@@ -157,7 +157,7 @@ function openOptions() {
   openSheet('Options', [
     group('On web pages'),
     toggle('hoverButton', 'Save button on images', 'Shows when you point at an image or video', settings.hoverButton !== false, set('hoverButton')),
-    toggle('altClick', 'Alt + right-click to save', 'Saves the image straight away', settings.altClick !== false, set('altClick')),
+    toggle('altClick', 'Alt + right-click to save', 'Saves the image or video straight away', settings.altClick !== false, set('altClick')),
     toggle('dragDock', 'Collections while dragging', 'Drop an image or link on one to save it there', settings.dragDock !== false, set('dragDock')),
     group('Quick saves'),
     toggle('defaultFolder', `Always save to ${current ? esc(current.name) : 'Inbox'}`, 'For the Save button, Alt + right-click and shortcuts', !!settings.defaultFolder, (v) => set('defaultFolder')(v ? folder : '')),
@@ -234,8 +234,8 @@ async function run(m) {
   busy = true;
   setMsg('');
   await chrome.storage.local.set({ lastFolder: folder });
-  // Area, batch and full page carry on in the page; the popup gets out of the way.
-  if (m === 'region' || m === 'batch' || m === 'full') {
+  // Picking, area, batch and full page carry on in the page; the popup gets out of the way.
+  if (m === 'pick' || m === 'region' || m === 'batch' || m === 'full') {
     send({ type: 'popup-run', mode: m, tabId: tab.id, extra: extra() });
     setTimeout(() => window.close(), 60);
     return;

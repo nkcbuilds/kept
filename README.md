@@ -24,7 +24,7 @@
 
 Keep the thing the moment you see it, without breaking your flow.
 
-- **From the browser.** Right-click any image, video, link or page, hover an image and hit **Save**, or drag it onto one of your collections. Capture an area, the visible page or the whole scrolling page. Pick dozens of images from a board or feed at once. [About the extension →](docs/extension.md)
+- **From the browser.** Right-click anything and Kept saves the real file underneath (the full-size image, or the 1440p video instead of its preview), even through links and overlays. Point and click to save any element, hover to hit **Save**, or drag onto a collection. Capture an area or the whole scrolling page, or pick dozens of images and videos from a board or feed at once. [About the extension →](docs/extension.md)
 - **From any app.** <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd> captures an area of the screen, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> the whole screen, and <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> whatever is on the clipboard, even while Kept sits in the tray.
 - **From your desktop.** Drop files and folders on the window, paste images and links, or jot a note.
 

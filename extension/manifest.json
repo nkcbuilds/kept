@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Kept: save to your library",
   "short_name": "Kept",
-  "version": "0.3.0",
-  "description": "Save images, videos, pages, screenshots and notes from any site into the Kept desktop library on Windows.",
+  "version": "0.4.0",
+  "description": "Save images, videos, any part of a page, screenshots and notes from any site into the Kept desktop library on Windows.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -39,6 +39,7 @@
       ],
       "js": [
         "glyphs.js",
+        "resolve.js",
         "content.js"
       ],
       "run_at": "document_idle"
@@ -51,6 +52,12 @@
       },
       "description": "Open the Kept popup"
     },
+    "pick-element": {
+      "suggested_key": {
+        "default": "Alt+Shift+E"
+      },
+      "description": "Pick an element to save"
+    },
     "capture-region": {
       "suggested_key": {
         "default": "Alt+Shift+A"
@@ -58,9 +65,6 @@
       "description": "Capture an area of the page"
     },
     "capture-full": {
-      "suggested_key": {
-        "default": "Alt+Shift+F"
-      },
       "description": "Capture the full page"
     },
     "save-page": {

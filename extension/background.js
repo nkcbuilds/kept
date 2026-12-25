@@ -123,7 +123,7 @@ let lastShot = null;
 async function ensureContent(tab) {
   const pong = await tell(tab.id, { type: 'kept-hello' });
   if (pong) return;
-  await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['glyphs.js', 'content.js'] });
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['glyphs.js', 'resolve.js', 'content.js'] });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -141,6 +141,13 @@ async function captureTab(tab, format = 'png', quality = 90) {
   } finally {
     await tell(tab.id, { type: 'kept-hide-ui', on: false });
   }
+}
+
+// Screenshot pixels per CSS pixel. The page's devicePixelRatio already includes zoom; the
+// bitmap's own size can't be trusted alone, as it may carry scrollbars or window edges.
+function captureScale(bmp, m) {
+  const dpr = m.dpr || 1;
+  return bmp.height >= m.viewH * dpr * 0.98 ? dpr : bmp.height / m.viewH;
 }
 
 async function bitmapOf(dataUrl) {
@@ -188,18 +195,23 @@ async function saveImage({ srcUrl, pageUrl, title, tabId, extra = {} }) {
   return r;
 }
 
-async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, extra = {} }) {
+async function saveVideo({ srcUrl, pageUrl, title, tabId, tab, rect, frame, thumb, extra = {} }) {
   extra = await withFolder(extra);
   if (srcUrl && /^https?:/.test(srcUrl)) {
     await toast(tabId, 'Downloading video…', true, { sub: title || '', busy: true });
     const r = await save({ kind: 'video', srcUrl, pageUrl, title, ...extra });
-    await toast(tabId, `Saved to ${await whereTo(extra)}`, true, { sub: `Video · ${itemName(r)}` });
+    const t = thumb && /^https?:|^data:/.test(thumb) && thumb.length < 200000 ? thumb : '';
+    await toast(tabId, r.reused ? `Already in ${await whereTo(extra)}` : `Saved to ${await whereTo(extra)}`, true, { sub: `Video · ${itemName(r)}`, thumb: t });
     return r;
   }
   // Streaming videos (blob: or MSE sources) can't be downloaded: keep the current
-  // frame with the page link and time, like a bookmark into the video.
-  const shot = await captureTab(tab);
-  const screenshot = rect ? await cropDataUrl(shot, rect, rect.dpr || 1) : shot;
+  // frame with the page link and time, like a bookmark into the video. The page reads
+  // the frame at full resolution when the video's origin allows; otherwise crop a shot.
+  let screenshot = frame || '';
+  if (!screenshot) {
+    const shot = await captureTab(tab);
+    screenshot = rect ? await cropDataUrl(shot, rect, rect.dpr || 1) : shot;
+  }
   let url = pageUrl;
   if (rect && rect.time > 1 && /youtube\.com\/watch/.test(pageUrl)) {
     const u = new URL(pageUrl);
@@ -275,9 +287,9 @@ async function captureFull(tab, extra = {}) {
       const bmp = await bitmapOf(await captureTab(tab));
       try {
         if (!canvas) {
-          scale = bmp.width / m.width;
+          scale = captureScale(bmp, m);
           total = Math.min(m.height, Math.floor(MAX_PX / scale));
-          canvas = new OffscreenCanvas(bmp.width, Math.round(total * scale));
+          canvas = new OffscreenCanvas(Math.round(m.width * scale), Math.round(total * scale));
           ctx = canvas.getContext('2d');
         }
         const realY = at ? at.y : y;
@@ -285,7 +297,7 @@ async function captureFull(tab, extra = {}) {
         const keep = Math.min(viewH, total - realY);
         if (keep > 0) {
           const h = Math.round(keep * scale);
-          ctx.drawImage(bmp, 0, 0, bmp.width, h, 0, Math.round(realY * scale), bmp.width, h);
+          ctx.drawImage(bmp, 0, 0, canvas.width, h, 0, Math.round(realY * scale), canvas.width, h);
         }
         if (realY + viewH >= total || (at && at.y < y)) break;
         y = realY + viewH;
@@ -300,6 +312,91 @@ async function captureFull(tab, extra = {}) {
   return saveScreenshot(tab, data, extra, 'full page');
 }
 
+// Screenshot one element the page picked (content.js keeps it), stitching bands when it's
+// taller than the window. Sticky headers are hidden after the first band so they don't repeat.
+async function captureElement(tab, extra = {}) {
+  const m = await tell(tab.id, { type: 'kept-el-begin' });
+  if (!m) throw new Error('That element is gone. Try again.');
+  const MAX_PX = 20000;
+  let canvas = null;
+  let ctx = null;
+  let scale = 1;
+  let height = m.h;
+  let left = 0;
+  let drawn = 0;
+  try {
+    let offset = 0;
+    let prevY = null;
+    for (let guard = 0; guard < 120; guard++) {
+      const r = await tell(tab.id, { type: 'kept-el-scroll', offset, hideSticky: guard > 0 });
+      if (!r) throw new Error('This page cannot be captured');
+      await sleep(guard ? 140 : 60);
+      const bmp = await bitmapOf(await captureTab(tab));
+      try {
+        if (!canvas) {
+          scale = captureScale(bmp, m);
+          height = Math.min(m.h, Math.floor(MAX_PX / scale));
+          left = Math.max(0, r.x);
+          const width = Math.min(m.viewW, r.x + r.w) - left;
+          if (width < 4) throw new Error('That element is off screen');
+          canvas = new OffscreenCanvas(Math.round(width * scale), Math.max(1, Math.round(height * scale)));
+          ctx = canvas.getContext('2d');
+        }
+        // The part of the element on screen, in the element's own coordinates.
+        // A capture can be a few pixels shorter than the page's idea of the window (zoom,
+        // scrollbars), so the bitmap itself says how far down is really there.
+        const vb = Math.min(r.vb, bmp.height / scale);
+        const from = Math.max(0, r.vt - r.y);
+        const to = Math.min(height, vb - r.y);
+        if (to > from) {
+          const sx = Math.round(left * scale);
+          const sy = Math.round((r.y + from) * scale);
+          const sh = Math.min(bmp.height - sy, Math.round((to - from) * scale));
+          if (sh > 0) ctx.drawImage(bmp, sx, sy, canvas.width, sh, 0, Math.round(from * scale), canvas.width, sh);
+          drawn = Math.max(drawn, to);
+        }
+        if (to >= height) break;
+        // Stop where the page won't scroll any further rather than repeat the same band.
+        if (to <= offset || (prevY !== null && Math.abs(r.y - prevY) < 1)) break;
+        prevY = r.y;
+        offset = to;
+      } finally {
+        bmp.close();
+      }
+    }
+  } finally {
+    await tell(tab.id, { type: 'kept-el-end' });
+  }
+  if (!drawn) throw new Error('That element is off screen');
+  // When the page ran out of scroll before the element did, keep only what was captured.
+  if (drawn < height - 1) {
+    const h = Math.round(drawn * scale);
+    const c = new OffscreenCanvas(canvas.width, h);
+    c.getContext('2d').drawImage(canvas, 0, 0, canvas.width, h, 0, 0, canvas.width, h);
+    canvas = c;
+  }
+  const data = await blobToDataUrl(await canvas.convertToBlob({ type: 'image/png' }));
+  return saveScreenshot(tab, data, extra, 'element');
+}
+
+async function startPick(tab, extra = {}) {
+  await ensureContent(tab);
+  await tell(tab.id, { type: 'kept-pick', folder: (extra.folders && extra.folders[0]) || '' });
+}
+
+// Whatever the right-click landed on: the media under it (seen through links and overlays),
+// else the link, else the page.
+async function saveSmart(tab, info, extra = {}) {
+  const t = await tell(tab.id, { type: 'kept-resolve-last' });
+  if (t && t.mediaType === 'video') return saveVideo({ ...t, tabId: tab.id, tab, extra });
+  if (t && t.mediaType === 'image' && t.srcUrl) return saveImage({ srcUrl: t.srcUrl, pageUrl: t.pageUrl, title: t.title, tabId: tab.id, extra });
+  if (info.srcUrl && info.mediaType === 'image') return saveImage({ srcUrl: info.srcUrl, pageUrl: info.pageUrl || tab.url, title: tab.title, tabId: tab.id, extra });
+  if (info.srcUrl && info.mediaType === 'video') return saveVideo({ srcUrl: info.srcUrl, pageUrl: info.pageUrl || tab.url, title: tab.title, tabId: tab.id, tab, extra });
+  if (info.linkUrl) return saveBookmark(info.linkUrl, tab, extra);
+  if (info.selectionText) return saveNote(info.selectionText, tab, extra);
+  return savePage(tab, extra);
+}
+
 async function batchSave(tab, items, extra = {}) {
   extra = await withFolder(extra);
   let ok = 0;
@@ -311,7 +408,8 @@ async function batchSave(tab, items, extra = {}) {
     while (next < items.length) {
       const it = items[next++];
       try {
-        await saveImage({ srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, tabId: null, extra });
+        if (it.kind === 'video') await save({ kind: 'video', srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, ...extra });
+        else await saveImage({ srcUrl: it.src, pageUrl: tab.url, title: it.alt || tab.title, tabId: null, extra });
         ok++;
       } catch {
         failed++;
@@ -323,8 +421,8 @@ async function batchSave(tab, items, extra = {}) {
   await tell(tab.id, { type: 'kept-progress', done: 0, total: items.length });
   await Promise.all(Array.from({ length: concurrency }, worker));
   const where = await whereTo(extra);
-  if (failed) await toast(tab.id, `Saved ${ok} of ${ok + failed} images`, false, { sub: `${failed} couldn’t be downloaded` });
-  else await toast(tab.id, `Saved to ${where}`, true, { sub: `${ok} image${ok === 1 ? '' : 's'}`, thumb: items[0] && items[0].src.length < 200000 ? items[0].src : '' });
+  if (failed) await toast(tab.id, `Saved ${ok} of ${ok + failed}`, false, { sub: `${failed} couldn’t be downloaded` });
+  else await toast(tab.id, `Saved to ${where}`, true, { sub: `${ok} item${ok === 1 ? '' : 's'}`, thumb: items[0] && items[0].thumb && items[0].thumb.length < 200000 ? items[0].thumb : '' });
   return { ok, failed };
 }
 
@@ -353,32 +451,36 @@ function buildMenus() {
 async function doBuildMenus() {
   await chrome.contextMenus.removeAll();
   const folders = await loadFolders();
-  const groups = [
-    ['image', 'Save image to Kept', ['image']],
-    ['video', 'Save video to Kept', ['video']],
-    ['link', 'Save link to Kept', ['link']],
-    ['selection', 'Save selection as a note', ['selection']],
-    ['page', 'Save page to Kept', ['page']],
-  ];
-  for (const [id, title, contexts] of groups) {
-    chrome.contextMenus.create({ id, title, contexts });
-    if (folders.length) {
-      const parent = `${id}|to`;
-      chrome.contextMenus.create({ id: parent, title: `${title.replace(' to Kept', '')} to folder`, contexts });
-      for (const f of folders) chrome.contextMenus.create({ id: `${id}|${f.id}`, parentId: parent, title: f.path || f.name, contexts });
-    }
+  const media = ['page', 'image', 'video', 'audio', 'link', 'frame'];
+  const add = (id, title, contexts, parentId) => chrome.contextMenus.create({ id, title, contexts, ...(parentId ? { parentId } : {}) });
+  // One smart item: the image or video under the pointer, even under a link or overlay.
+  add('smart', 'Save to Kept', media);
+  if (folders.length) {
+    add('smart|to', 'Save to collection', media);
+    for (const f of folders) add(`smart|${f.id}`, f.path || f.name, media, 'smart|to');
   }
-  chrome.contextMenus.create({ id: 'sep1', type: 'separator', contexts: ['page', 'image', 'video'] });
-  chrome.contextMenus.create({ id: 'region', title: 'Capture area…', contexts: ['page', 'image', 'video'] });
-  chrome.contextMenus.create({ id: 'visible', title: 'Capture visible part', contexts: ['page', 'image', 'video'] });
-  chrome.contextMenus.create({ id: 'full', title: 'Capture full page', contexts: ['page', 'image', 'video'] });
-  chrome.contextMenus.create({ id: 'batch', title: 'Save images on this page…', contexts: ['page', 'image'] });
+  add('link', 'Save link as bookmark', ['link']);
+  add('page', 'Save page', ['page']);
+  add('selection', 'Save selection as a note', ['selection']);
+  if (folders.length) {
+    add('selection|to', 'Save selection to collection', ['selection']);
+    for (const f of folders) add(`selection|${f.id}`, f.path || f.name, ['selection'], 'selection|to');
+  }
+  chrome.contextMenus.create({ id: 'sep1', type: 'separator', contexts: media });
+  add('pick', 'Pick an element to save…', media);
+  add('region', 'Capture area…', media);
+  add('visible', 'Capture visible part', media);
+  add('full', 'Capture full page', media);
+  chrome.contextMenus.create({ id: 'sep2', type: 'separator', contexts: media });
+  add('batch', 'Save images and videos on this page…', media);
 }
 
 chrome.runtime.onInstalled.addListener(buildMenus);
 chrome.runtime.onStartup.addListener(buildMenus);
 
 async function run(kind, tab, info = {}, extra = {}) {
+  if (kind === 'smart') return saveSmart(tab, info, extra);
+  if (kind === 'pick') return startPick(tab, extra);
   if (kind === 'image') return saveImage({ srcUrl: info.srcUrl, pageUrl: info.pageUrl || tab.url, title: tab.title, tabId: tab.id, extra });
   if (kind === 'video') {
     const rect = await tell(tab.id, { type: 'kept-last-target' });
@@ -412,6 +514,7 @@ const COMMANDS = {
   'capture-visible': 'visible',
   'capture-full': 'full',
   'batch-images': 'batch',
+  'pick-element': 'pick',
 };
 
 chrome.commands.onCommand.addListener(async (cmd, tab) => {
@@ -449,7 +552,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'quick-save': {
         // hover button, Alt+right-click and the drag dock
         const extra = msg.folder ? { folders: [msg.folder] } : {};
-        if (msg.mediaType === 'video') return saveVideo({ srcUrl: msg.srcUrl, pageUrl: msg.pageUrl, title: msg.title, tabId: tab.id, tab, rect: msg.rect, extra });
+        if (msg.mediaType === 'video') return saveVideo({ ...msg, tabId: tab.id, tab, extra });
         if (msg.mediaType === 'link') return saveBookmark(msg.srcUrl, tab, { ...extra, title: msg.title });
         return saveImage({ srcUrl: msg.srcUrl, pageUrl: msg.pageUrl, title: msg.title, tabId: tab.id, extra });
       }
@@ -461,6 +564,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const data = await cropDataUrl(await captureTab(tab), msg.rect, msg.rect.dpr || 1);
         return saveScreenshot(tab, data, extra, 'capture');
       }
+      case 'element-capture':
+        return captureElement(tab, { ...(msg.folder ? { folders: [msg.folder] } : {}), title: msg.title });
       case 'batch-save':
         return batchSave(tab, msg.items, msg.folder ? { folders: [msg.folder] } : {});
       case 'popup-run': {

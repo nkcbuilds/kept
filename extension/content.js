@@ -5,6 +5,7 @@
   if (window.__keptLoaded) return;
   window.__keptLoaded = true;
   const { ICON, tile } = globalThis.KEPT_UI;
+  const R = globalThis.KEPT_RESOLVE;
 
   const send = (msg) => chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, error: String(e.message || e) }));
   const h = (tag, cls, html) => {
@@ -113,83 +114,39 @@
     showToast({ title, sub, thumb: msg.thumb || '', state });
   }
 
-  // ---------- media helpers ----------
-  // Pick the highest-resolution candidate from a srcset string (e.g. Dribbble/Awwwards/Framer
-  // 2x or 1600w assets) instead of saving a small fallback thumbnail.
-  function bestFromSrcset(srcset) {
-    if (!srcset) return '';
-    let bestUrl = '';
-    let bestScore = -1;
-    // Split candidates while tolerating commas inside URLs (e.g. Cloudinary / Imgix transforms).
-    for (const part of srcset.trim().split(/,(?=\s*(?:https?:|\/|\.|data:))/)) {
-      const tokens = part.trim().split(/\s+/);
-      if (!tokens[0]) continue;
-      const desc = tokens[1] || '1x';
-      let score = 1;
-      if (desc.endsWith('w')) score = parseFloat(desc) || 1;
-      else if (desc.endsWith('x')) score = (parseFloat(desc) || 1) * 1000;
-      if (score > bestScore) {
-        bestScore = score;
-        bestUrl = tokens[0];
-      }
+  // ---------- saving what's under the pointer ----------
+  // `d` is a target from resolve.js: a video, image, SVG or canvas, with its best source.
+  async function saveTarget(d, folder) {
+    if (d.kind === 'video') {
+      await R.warm(); // the page's full list of renditions, for the best file
+      const fresh = R.describe(d.el);
+      if (fresh && (fresh.src || !d.src)) d = fresh;
     }
-    if (!bestUrl) return '';
-    try {
-      return new URL(bestUrl, location.href).href;
-    } catch {
-      return bestUrl;
-    }
-  }
-  function bestImgSrc(img) {
-    // Check <picture><source srcset> first (skipping AVIF/unsupported only if browser didn't pick it?
-    // Kept decodes WebP/AVIF/JPEG/PNG natively via WIC, so highest resolution wins).
-    const pic = img.parentElement && img.parentElement.tagName === 'PICTURE' ? img.parentElement : null;
-    if (pic) {
-      for (const s of pic.querySelectorAll('source[srcset]')) {
-        const u = bestFromSrcset(s.getAttribute('srcset'));
-        if (u) return u;
-      }
-    }
-    return bestFromSrcset(img.getAttribute('srcset')) || img.currentSrc || img.src || '';
-  }
-  function mediaSrc(m) {
-    if (m.tagName === 'IMG') return bestImgSrc(m);
-    if (m.tagName === 'VIDEO') return m.currentSrc || m.src || (m.querySelector('source') || {}).src || '';
-    return '';
-  }
-  function rectOf(m) {
-    const r = m.getBoundingClientRect();
-    return { x: r.left, y: r.top, w: r.width, h: r.height, dpr: window.devicePixelRatio || 1, time: m.currentTime || 0 };
-  }
-  const titleOf = (m) => ((m && (m.alt || m.title || m.getAttribute('aria-label'))) || document.title || '').slice(0, 160);
-
-  async function quickSave(m, folder) {
-    const res = await send({
-      type: 'quick-save',
-      mediaType: m.tagName === 'VIDEO' ? 'video' : 'image',
-      srcUrl: mediaSrc(m),
-      pageUrl: location.href,
-      title: titleOf(m),
-      rect: rectOf(m),
-      folder,
-    });
+    const req = R.request(d);
+    const res = req.mediaType === 'element' ? await captureElement(d.el, folder) : await send({ type: 'quick-save', ...req, folder });
     if (!res || !res.ok) showToast({ title: 'Couldn’t save', sub: (res && res.error) || 'Is Kept running?', state: 'err' });
     return res;
   }
+  // A screenshot of exactly one element, stitched when it's taller than the window.
+  let capEl = null;
+  function captureElement(el, folder) {
+    capEl = el;
+    return send({ type: 'element-capture', title: R.titleOf(el), folder });
+  }
 
   // ---------- last right-clicked element; Alt+right-click saves at once ----------
-  let lastTarget = null;
+  let lastPoint = null;
   document.addEventListener(
     'contextmenu',
     (e) => {
-      lastTarget = e.target;
+      lastPoint = { x: e.clientX, y: e.clientY };
       if (!opts.altClick || !e.altKey) return;
-      const m = e.target.closest && e.target.closest('img, video');
-      if (!m || !mediaSrc(m)) return;
+      const d = R.at(e.clientX, e.clientY);
+      if (!d) return;
       e.preventDefault();
       e.stopPropagation();
       showToast({ title: 'Saving to Kept…', state: 'busy' });
-      quickSave(m);
+      saveTarget(d);
     },
     true,
   );
@@ -218,28 +175,40 @@
     el.classList.toggle('busy', state === 'busy');
     el.classList.toggle('done', state === 'done');
     const main = el.querySelector('.main');
+    const what = current && current.kind === 'video' && current.src ? ' video' : '';
     if (state === 'busy') main.innerHTML = `${spinner()}<span>Saving</span>`;
     else if (state === 'done') main.innerHTML = `${ICON.check}<span>Saved</span>`;
-    else main.innerHTML = `${ICON.save}<span>Save</span>`;
+    else main.innerHTML = `${ICON.save}<span>Save${what}</span>`;
+    main.title = current ? `Save to Kept · ${R.label(current)}` : 'Save to Kept';
   }
   const spinner = () =>
     '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path d="M12 4a8 8 0 0 1 8 8" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>';
 
   function place() {
     if (!current || !hover) return;
-    const r = current.getBoundingClientRect();
+    const r = current.el.getBoundingClientRect();
     const vw = document.documentElement.clientWidth;
     hover.style.top = `${Math.max(8, Math.min(r.top + 10, r.bottom - 42))}px`;
     hover.style.right = `${Math.max(8, vw - Math.min(r.right, vw) + 10)}px`;
   }
   function showHover(m) {
-    if (current !== m) {
+    if (!current || current.el !== m.el || current.src !== m.src) {
       current = m;
       setHover('idle');
     }
     clearTimeout(hideTimer);
     hoverEl();
     place();
+    if (m.kind === 'video') {
+      R.warm().then(() => {
+        if (!current || current.el !== m.el || hover.classList.contains('busy')) return;
+        const f = R.describe(m.el);
+        if (f && f.src && f.src !== current.src) {
+          current = f;
+          setHover('idle');
+        }
+      });
+    }
     requestAnimationFrame(() => hover && hover.classList.add('show'));
     folders(); // warm the collection list for the menu and the dock
   }
@@ -254,19 +223,16 @@
     else hideTimer = setTimeout(go, 220);
   }
   function mediaAt(x, y) {
-    const stack = document.elementsFromPoint(x, y);
-    if (stack[0] === host) return 'ui';
-    for (const n of stack.slice(0, 8)) {
-      if (n.tagName !== 'IMG' && n.tagName !== 'VIDEO') continue;
-      if (!mediaSrc(n)) continue;
-      const r = n.getBoundingClientRect();
-      if (r.width >= 140 && r.height >= 100) return n;
-    }
-    return null;
+    const top = document.elementFromPoint(x, y);
+    if (top === host) return 'ui';
+    const d = R.at(x, y, { min: 100 });
+    if (!d || (d.kind !== 'video' && d.kind !== 'image') || (d.kind === 'image' && !d.src)) return null;
+    const r = d.el.getBoundingClientRect();
+    return r.width >= 140 && r.height >= 100 ? d : null;
   }
   function probe() {
     probing = false;
-    if (!opts.hoverButton || dragged || region || panel || px < 0) return;
+    if (!opts.hoverButton || dragged || region || panel || picker || px < 0) return;
     const m = mediaAt(px, py);
     if (m === 'ui') {
       clearTimeout(hideTimer);
@@ -311,7 +277,7 @@
     const m = current;
     closeMenu();
     setHover('busy');
-    const res = await quickSave(m);
+    const res = await saveTarget(m);
     if (res && res.ok) {
       setHover('done');
       setTimeout(() => settle(m), 1100);
@@ -320,7 +286,7 @@
   // After "Saved": back to "Save" while the pointer is still on the image, otherwise fade out.
   function settle(m) {
     const at = px >= 0 ? mediaAt(px, py) : null;
-    if (current === m && (at === m || at === 'ui')) return setHover('idle');
+    if (current === m && (at === 'ui' || (at && at.el === m.el))) return setHover('idle');
     hideHover(true);
     setTimeout(() => setHover('idle'), 200);
   }
@@ -388,7 +354,7 @@
       if (!m) return;
       current = m;
       setHover('busy');
-      const res = await quickSave(m, id);
+      const res = await saveTarget(m, id);
       setHover(res && res.ok ? 'done' : 'idle');
       setTimeout(() => settle(m), 1100);
     });
@@ -425,7 +391,7 @@
         if (item.kind === 'link') {
           const res = await send({ type: 'quick-save', mediaType: 'link', srcUrl: item.url, title: item.title, folder });
           if (!res || !res.ok) showToast({ title: 'Couldn’t save', sub: (res && res.error) || 'Is Kept running?', state: 'err' });
-        } else await quickSave(item.media, folder);
+        } else await saveTarget(item.media, folder);
       });
       rows.appendChild(row);
     };
@@ -451,8 +417,8 @@
     (e) => {
       if (!opts.dragDock) return;
       const t = e.target;
-      const m = t.closest && t.closest('img, video');
-      if (m && mediaSrc(m)) dragged = { kind: 'media', media: m };
+      const m = R.at(e.clientX, e.clientY) || R.describe(t.closest && t.closest('img, video'));
+      if (m && (m.src || m.kind === 'svg')) dragged = { kind: 'media', media: m };
       else {
         const a = t.closest && t.closest('a[href]');
         if (!a || !/^https?:/.test(a.href)) return;
@@ -561,35 +527,17 @@
   }
 
   // ---------- batch picker ----------
-  function pageImages(min) {
-    const seen = new Set();
-    const out = [];
-    const add = (src, w, h2, alt) => {
-      if (!src || seen.has(src) || src.startsWith('blob:')) return;
-      if (w < min && h2 < min) return;
-      seen.add(src);
-      out.push({ src, w: Math.round(w), h: Math.round(h2), alt: (alt || '').slice(0, 160) });
-    };
-    for (const img of document.images) add(bestImgSrc(img), img.naturalWidth, img.naturalHeight, img.alt);
-    for (const v of document.querySelectorAll('video[poster]')) add(v.poster, v.clientWidth, v.clientHeight, v.title);
-    for (const n of document.querySelectorAll('[style*="background"]')) {
-      const m = /url\(["']?([^"')]+)["']?\)/.exec(n.style.backgroundImage || '');
-      if (m) add(new URL(m[1], location.href).href, n.clientWidth, n.clientHeight, n.getAttribute('aria-label'));
-    }
-    return out;
-  }
-
   let panel = null;
   async function openBatch() {
     if (panel) return;
     hideHover(true);
-    const list = await folders();
+    const [list] = await Promise.all([folders(), R.warm()]);
     let folder = '';
     panel = h('div', 'scrim');
     const sheet = h('div', 'sheet');
     sheet.innerHTML = `
       <div class="sheet-head">
-        <span class="t">Save images</span><span class="c"></span>
+        <span class="t">Save images and videos</span><span class="c"></span>
         <div class="seg">${[0, 160, 400, 800].map((v) => `<button data-min="${v}">${v ? `${v}px+` : 'All'}</button>`).join('')}</div>
         <button class="ghost more" title="Scroll the page to load more images (boards, feeds, search results)">Load more</button>
         <button class="ghost all">Select all</button>
@@ -632,7 +580,7 @@
     const seen = new Map();
     const collect = () => {
       let added = 0;
-      for (const im of pageImages(0)) {
+      for (const im of R.pageMedia()) {
         // An image still loading has no size yet; pick it up on a later pass instead of
         // filing it as 0 × 0, which a size filter would then hide for good.
         if (!im.w && !im.h) continue;
@@ -644,8 +592,15 @@
       return added;
     };
     const addCell = (im) => {
-      const cell = h('div', 'cell', `<img alt="" loading="lazy"><span class="tick">${ICON.check}</span><span class="dims">${im.w ? `${im.w} × ${im.h}` : ''}</span>`);
-      cell.querySelector('img').src = im.src;
+      const dims = im.kind === 'video' && im.q && im.q !== 700 && im.q >= 240 ? `${Math.round(im.q)}p` : im.w ? `${im.w} × ${im.h}` : '';
+      const badge = im.kind === 'video' ? `<span class="kind">${ICON.play}Video</span>` : '';
+      const cell = h('div', 'cell', `<img alt="" loading="lazy"><span class="tick">${ICON.check}</span>${badge}<span class="dims">${dims}</span>`);
+      if (im.thumb) cell.querySelector('img').src = im.thumb;
+      else {
+        const v = h('video');
+        Object.assign(v, { muted: true, preload: 'metadata', src: im.src + '#t=0.5' });
+        cell.querySelector('img').replaceWith(v);
+      }
       cell.classList.toggle('on', picked.has(im));
       cell.addEventListener('click', () => {
         if (picked.has(im)) picked.delete(im);
@@ -657,10 +612,11 @@
     };
     const big = (im) => im.w >= min || im.h >= min;
     const refresh = () => {
-      $('.c').textContent = `${images.length} found`;
+      const nv = images.filter((i) => i.kind === 'video').length;
+      $('.c').textContent = nv ? `${images.length - nv} images · ${nv} video${nv === 1 ? '' : 's'}` : `${images.length} found`;
       status.textContent = picked.size ? `${picked.size} selected` : 'Click images to select them';
       go.disabled = !picked.size;
-      go.textContent = picked.size ? `Save ${picked.size} image${picked.size === 1 ? '' : 's'}` : 'Save';
+      go.textContent = picked.size ? `Save ${picked.size} item${picked.size === 1 ? '' : 's'}` : 'Save';
       all.textContent = picked.size === images.length && images.length ? 'Select none' : 'Select all';
     };
     const render = (m) => {
@@ -671,7 +627,7 @@
       for (const im of [...picked]) if (!big(im)) picked.delete(im);
       grid.replaceChildren();
       for (const im of images) addCell(im);
-      if (!images.length) grid.appendChild(h('div', 'empty', 'No images this size on the page.'));
+      if (!images.length) grid.appendChild(h('div', 'empty', 'Nothing this size on the page.'));
       refresh();
     };
     // Load more: scroll the page underneath, picking up what each screen loads, until nothing
@@ -763,6 +719,218 @@
     window.removeEventListener('keydown', escBatch, true);
   }
 
+
+  // ---------- element picker ----------
+  // Point at anything: media is saved as its original file, anything else as a screenshot
+  // of exactly that element. ↑ ↓ (or Alt + scroll) step out to the parent and back; plain
+  // scrolling still scrolls the page.
+  let picker = null;
+  function pickElement(folder) {
+    if (picker) return;
+    hideHover(true);
+    closeMenu();
+    const L = ui();
+    const box = h('div', 'pick-box');
+    const tag = h('div', 'pick-tag');
+    const hint = h('div', 'pick-hint', `${ICON.target}<span>Click what you want to save</span><span class="dim"><kbd>↑</kbd><kbd>↓</kbd> parent and child</span><kbd>Esc</kbd>`);
+    L.append(box, tag, hint);
+    picker = { box, tag, hint, chain: [], level: 0, x: -1, y: -1, folder, target: null };
+
+    const build = (x, y) => {
+      const top = document.elementsFromPoint(x, y).find((n) => n !== host && n !== document.documentElement);
+      if (!top) return;
+      // The first level is the media under the pointer when there is some, seen through
+      // the links and overlays covering it.
+      const d = R.at(x, y, { min: 24 });
+      const chain = [];
+      let e = d ? d.el : top instanceof SVGElement && top.tagName !== 'svg' ? top.ownerSVGElement || top : top;
+      for (; e && e !== document.documentElement; e = e.parentElement) {
+        const r = e.getBoundingClientRect();
+        if (r.width < 8 || r.height < 8) continue;
+        if (chain.length && sameBox(r, chain[chain.length - 1].getBoundingClientRect())) continue; // wrappers add nothing
+        chain.push(e);
+      }
+      picker.chain = chain;
+      picker.media = d;
+      if (d && d.kind === 'video' && !picker.warmed) {
+        picker.warmed = true;
+        R.warm().then(refresh);
+      }
+      picker.level = Math.min(picker.level, chain.length - 1);
+    };
+    const sameBox = (a, b) => Math.abs(a.left - b.left) < 2 && Math.abs(a.top - b.top) < 2 && Math.abs(a.width - b.width) < 2 && Math.abs(a.height - b.height) < 2;
+    const show = () => {
+      const el = picker.chain[picker.level];
+      if (!el) {
+        box.style.display = tag.style.display = 'none';
+        picker.target = null;
+        return;
+      }
+      const d = picker.level === 0 && picker.media && picker.media.el === el ? picker.media : R.describe(el);
+      picker.target = d && (d.src || d.kind === 'svg' || d.kind === 'canvas' || (d.kind === 'video')) ? d : { kind: 'element', el };
+      const r = el.getBoundingClientRect();
+      Object.assign(box.style, { display: 'block', left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+      box.classList.toggle('media', picker.target.kind !== 'element');
+      const what = picker.target.kind === 'element' ? `Screenshot · ${Math.round(r.width)} × ${Math.round(r.height)}` : R.label(picker.target);
+      const name = el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '');
+      tag.innerHTML = `<b>${esc(what)}</b><span>${esc(name)}</span>`;
+      tag.style.display = 'flex';
+      const below = r.bottom + 34 < innerHeight;
+      tag.style.left = `${Math.max(8, Math.min(r.left, innerWidth - tag.offsetWidth - 8))}px`;
+      tag.style.top = `${below ? r.bottom + 8 : Math.max(8, r.top - 34)}px`;
+      if (r.top < 0 && r.bottom > innerHeight - 34) tag.style.top = `${innerHeight - 42}px`;
+    };
+    const refresh = () => {
+      if (!picker || picker.x < 0) return;
+      build(picker.x, picker.y);
+      show();
+    };
+    let raf = 0;
+    const onMove = (e) => {
+      picker.x = e.clientX;
+      picker.y = e.clientY;
+      picker.level = 0;
+      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), refresh()));
+    };
+    const step = (by) => {
+      if (!picker.chain.length) return;
+      picker.level = Math.max(0, Math.min(picker.chain.length - 1, picker.level + by));
+      show();
+    };
+    const block = (e) => {
+      if (e.composedPath && e.composedPath().includes(host)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    };
+    const onClick = async (e) => {
+      block(e);
+      if (e.button !== 0) return;
+      const t = picker.target;
+      const f = picker.folder;
+      done();
+      if (!t) return;
+      showToast({ title: 'Saving to Kept…', state: 'busy' });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (t.kind === 'element') {
+        const res = await captureElement(t.el, f);
+        if (!res || !res.ok) showToast({ title: 'Capture failed', sub: (res && res.error) || '', state: 'err' });
+      } else await saveTarget(t, f);
+    };
+    const onWheel = (e) => {
+      if (!e.altKey) return;
+      block(e);
+      step(e.deltaY < 0 ? 1 : -1);
+    };
+    const onKey = (e) => {
+      if (!['Escape', 'ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) return;
+      // The page never sees these: Enter would open whatever link has focus.
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape') done();
+      else if (e.key === 'ArrowUp') step(1);
+      else if (e.key === 'ArrowDown') step(-1);
+      else if (picker.target) onClick({ button: 0, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+    };
+    const onScroll = () => requestAnimationFrame(show);
+    const evs = [
+      ['mousemove', onMove, { capture: true, passive: true }],
+      ['click', onClick, true],
+      ['mousedown', block, true],
+      ['mouseup', block, true],
+      ['pointerdown', block, true],
+      ['pointerup', block, true],
+      ['auxclick', block, true],
+      ['contextmenu', (e) => (block(e), done()), true],
+      ['wheel', onWheel, { capture: true, passive: false }],
+      ['keydown', onKey, true],
+      ['scroll', onScroll, { capture: true, passive: true }],
+    ];
+    for (const [t, f, o] of evs) window.addEventListener(t, f, o);
+    const cursor = document.createElement('style');
+    cursor.textContent = 'html, html * { cursor: crosshair !important; }';
+    (document.head || document.documentElement).appendChild(cursor);
+    function done() {
+      if (!picker) return;
+      for (const [t, f, o] of evs) window.removeEventListener(t, f, o);
+      box.remove();
+      tag.remove();
+      hint.remove();
+      cursor.remove();
+      picker = null;
+    }
+    if (px >= 0) onMove({ clientX: px, clientY: py });
+  }
+
+  // ---------- element capture (driven by the service worker) ----------
+  // The element is scrolled band by band inside whatever actually scrolls it: the window,
+  // or an inner panel on sites that scroll one.
+  let elCap = null;
+  function scrollerOf(el) {
+    for (let e = el.parentElement; e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+      const oy = getComputedStyle(e).overflowY;
+      if (/(auto|scroll|overlay)/.test(oy) && e.scrollHeight > e.clientHeight + 4) return e;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function elBegin() {
+    const el = capEl;
+    if (!el || !el.isConnected) return null;
+    const doc = document.documentElement;
+    const sc = scrollerOf(el);
+    elCap = { el, sc, top: sc.scrollTop, left: sc.scrollLeft, x: scrollX, y: scrollY, behavior: [doc.style.scrollBehavior, sc.style.scrollBehavior], hidden: [] };
+    doc.style.scrollBehavior = 'auto';
+    sc.style.scrollBehavior = 'auto';
+    if (toast) toast.classList.remove('show');
+    const r = el.getBoundingClientRect();
+    return { w: r.width, h: r.height, viewW: doc.clientWidth, viewH: innerHeight, dpr: window.devicePixelRatio || 1 };
+  }
+  // The part of the window the scroller shows.
+  function visible() {
+    const sc = elCap.sc;
+    if (sc === document.scrollingElement || sc === document.documentElement) return { vt: 0, vb: innerHeight };
+    const r = sc.getBoundingClientRect();
+    return { vt: Math.max(0, r.top), vb: Math.min(innerHeight, r.bottom) };
+  }
+  function rectNow() {
+    const r = elCap.el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height, ...visible() };
+  }
+  // Bring the band starting `offset` px into the element to the top of what's visible. An
+  // element that fits is centred instead, clear of sticky headers.
+  function elScroll(offset, hideSticky) {
+    if (!elCap) return null;
+    // Every band, since some bars (a back-to-top button) only appear once the page scrolls.
+    if (hideSticky) {
+      for (const n of document.querySelectorAll('body *')) {
+        if (n === elCap.el || n.contains(elCap.el) || elCap.el.contains(n)) continue;
+        const p = getComputedStyle(n).position;
+        if ((p === 'fixed' || p === 'sticky') && n.style.visibility !== 'hidden') {
+          elCap.hidden.push([n, n.style.visibility]);
+          n.style.visibility = 'hidden';
+        }
+      }
+    }
+    const r0 = elCap.el.getBoundingClientRect();
+    const { vt, vb } = visible();
+    if (offset === 0 && r0.top >= vt && r0.bottom <= vb) return rectNow();
+    const fits = r0.height <= vb - vt;
+    elCap.sc.scrollTop += fits ? r0.top - vt - (vb - vt - r0.height) / 2 : r0.top + offset - vt;
+    return rectNow();
+  }
+  function elEnd() {
+    if (!elCap) return;
+    for (const [n, v] of elCap.hidden) n.style.visibility = v;
+    elCap.sc.scrollTop = elCap.top;
+    elCap.sc.scrollLeft = elCap.left;
+    window.scrollTo(elCap.x, elCap.y);
+    document.documentElement.style.scrollBehavior = elCap.behavior[0];
+    elCap.sc.style.scrollBehavior = elCap.behavior[1];
+    elCap = null;
+    capEl = null;
+  }
+
   // ---------- messages from the service worker ----------
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     switch (msg.type) {
@@ -788,11 +956,28 @@
         if (panel) panel.querySelector('.status').textContent = msg.done < msg.total ? `Saving ${msg.done + 1} of ${msg.total}…` : 'Done';
         else if (msg.done < msg.total) showToast({ title: `Saving ${msg.done + 1} of ${msg.total}…`, state: 'busy' });
         break;
-      case 'kept-last-target': {
-        const v = lastTarget && lastTarget.closest ? lastTarget.closest('video') || lastTarget : null;
-        sendResponse(v ? rectOf(v) : null);
-        break;
+      case 'kept-resolve-last': {
+        // What the right-click landed on, looked at through overlays and links.
+        const pt = lastPoint;
+        R.warm().then(() => {
+          const d = pt ? R.at(pt.x, pt.y) : null;
+          sendResponse(d ? R.request(d) : null);
+        });
+        return true;
       }
+      case 'kept-pick':
+        pickElement(msg.folder || '');
+        break;
+      case 'kept-el-begin':
+        sendResponse(elBegin());
+        break;
+      case 'kept-el-scroll':
+        sendResponse(elScroll(msg.offset, msg.hideSticky));
+        break;
+      case 'kept-el-end':
+        elEnd();
+        sendResponse(true);
+        break;
       case 'kept-full-begin':
         sendResponse(fullBegin());
         break;

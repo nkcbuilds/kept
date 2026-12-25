@@ -14,17 +14,25 @@ Save images, video, links and whole pages into Kept straight from Chrome, Edge, 
 
 ## What it does
 
-- **Hover to save.** A Save button appears on images and videos. Its arrow opens your
-  collections so you can save straight into one.
-- **Alt + right-click** an image to save it at once, or right-click any image, video, link,
-  selection or page.
+- **It finds the real file.** Sites wrap images and videos in links and overlays, load them
+  lazily, or attach a video only when you hover. Kept looks through all of that and saves the
+  original: the largest image, or the best rendition of a video listed on the page (a 1440p
+  MP4 rather than the hover preview). Background images, SVG and canvas drawings count too.
+- **Right-click → Save to Kept** saves whatever is under the pointer, even on a card that's
+  a link. **Save link as bookmark** is there when you want the link instead.
+- **Alt + right-click** saves what's under the pointer at once, with no menu.
+- **Hover to save.** A Save button (Save video on videos) appears on media. Its arrow opens
+  your collections so you can save straight into one.
+- **Pick an element.** Point at anything and click. Media is saved as its file; anything else
+  (a section, a pricing table, a whole column) as a screenshot of exactly that element,
+  stitched when it's taller than the window. Arrow up and down step out to the parent and back.
 - **Drag to a collection.** Start dragging an image or link and a dock of your collections
   appears; drop it on one.
 - **Capture** an area, the visible part of the page, or the full page (it scrolls and stitches,
   and sticky headers appear once).
-- **Save a whole board.** Pick images on the page, filtered by size. **Load more** keeps
-  scrolling for you, so a whole Pinterest board, feed or search result can be saved at once.
-- **Streaming video** saves the current frame with a link back to the video.
+- **Save a whole board.** Pick images and videos on the page, filtered by size. **Load more**
+  keeps scrolling for you, so a whole Pinterest board, feed or search result can be saved at once.
+- **Streaming video** that can't be downloaded saves the current frame with a link back to it.
 - **The popup** previews the page and lets you add a name, tags, a collection and a description
   for agents before saving.
 - Toasts show what was saved and where.
@@ -36,9 +44,13 @@ Change them at `chrome://extensions/shortcuts`.
 | Shortcut | Action |
 | --- | --- |
 | Alt+Shift+K | Open the popup |
+| Alt+Shift+E | Pick an element to save |
 | Alt+Shift+S | Save the page |
 | Alt+Shift+A | Capture an area |
-| Alt+Shift+F | Capture the full page |
+| Alt + right-click | Save what's under the pointer |
+
+Capture the visible part, Capture the full page and Save images and videos have no shortcut
+until you set one.
 
 ## Privacy
 

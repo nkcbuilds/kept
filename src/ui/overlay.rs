@@ -944,7 +944,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
             col()
                 .w_full()
                 .gap(14.0)
-                .child(text("The Kept extension saves from Chrome, Edge, Brave and Arc straight into this library: hover an image and press Save, drag images onto a folder, Alt+right-click, pick images on a page to save in one go, or capture an area, the visible page or the full page.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+                .child(text("The Kept extension saves from Chrome, Edge, Brave and Arc straight into this library. Right-click anything to save the real file under it (the full image, or the best video), point and click to save any part of a page, hover and press Save, drag onto a folder, pick all the images and videos on a page, or capture an area or the full page.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
                 .child(section_label("Install"))
                 .child(text("1. Open chrome://extensions (or edge://extensions).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
                 .child(code_block("ext-path", dir.to_string_lossy().to_string()))
@@ -952,7 +952,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                     let _ = tx.open_path(&d2);
                 })))
                 .child(section_label("In the browser"))
-                .child(text("Alt+Shift+K  Popup  ·  Alt+Shift+S  Save page  ·  Alt+Shift+A  Capture area  ·  Alt+Shift+F  Full page\nAlt+right-click an image  Save it at once  ·  Drag an image  Drop it on a folder\nChange shortcuts at chrome://extensions/shortcuts")
+                .child(text("Alt+Shift+K  Popup  ·  Alt+Shift+E  Pick an element  ·  Alt+Shift+S  Save page  ·  Alt+Shift+A  Capture area\nAlt+right-click  Save what's under the pointer  ·  Drag an image  Drop it on a folder\nChange shortcuts at chrome://extensions/shortcuts")
                     .font(th::SMALL.lh(19.0))
                     .color(th::muted())
                     .wrap())
