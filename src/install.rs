@@ -33,6 +33,28 @@ pub fn is_installed_copy() -> bool {
     a.is_some() && a == b
 }
 
+/// A build straight out of Cargo (`…target\release\kept.exe`, or with `KEPT_DEV` set): it runs
+/// where it is, never installs itself and never updates itself.
+pub fn is_dev_build() -> bool {
+    if std::env::var_os("KEPT_DEV").is_some() {
+        return true;
+    }
+    is_cargo_output(&exe_dir())
+}
+
+/// `…\target\release` or `…\target\debug` (or a target folder with a prefix, `my-target`).
+fn is_cargo_output(dir: &Path) -> bool {
+    let name = |p: Option<&Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let profile = name(Some(dir));
+    (profile == "release" || profile == "debug") && name(dir.parent()).ends_with("target")
+}
+
+/// The version of Kept installed for this account, from its entry in Settings › Apps.
+pub fn installed_version() -> Option<String> {
+    let key = windows_registry::CURRENT_USER.open(UNINSTALL_KEY).ok()?;
+    key.get_string("DisplayVersion").ok().filter(|v| !v.is_empty())
+}
+
 /// Copy `src` (a file or folder) to `dst`, replacing what's there.
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     if src.is_dir() {
@@ -245,6 +267,9 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Download a release and put its files in place of this copy's. Kept runs the new version
 /// from its next start.
 pub fn apply(rel: &Release) -> Result<(), String> {
+    if is_dev_build() {
+        return Err("Development builds don't update themselves. Install Kept to get updates.".into());
+    }
     let url = rel.asset.as_deref().ok_or("This release has no Windows download.")?;
     let resp = ureq::get(url).set("User-Agent", "Kept-Updater").timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -303,7 +328,17 @@ pub fn relaunch_installed() {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{is_cargo_output, newer};
+    use std::path::Path;
+
+    #[test]
+    fn cargo_builds() {
+        assert!(is_cargo_output(Path::new(r"S:\kept\target\release")));
+        assert!(is_cargo_output(Path::new(r"C:\Temp\kept-target\debug")));
+        assert!(!is_cargo_output(Path::new(r"C:\Users\me\AppData\Local\Programs\Kept")));
+        assert!(!is_cargo_output(Path::new(r"C:\Users\me\Downloads\Kept")));
+        assert!(!is_cargo_output(Path::new(r"C:\Users\me\release")));
+    }
 
     #[test]
     fn versions() {

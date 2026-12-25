@@ -63,6 +63,12 @@ pub fn open_quick(s: &mut State, id: &str) {
     }
 }
 
+/// Quick Look is showing a picture that can zoom (not while pinning comments).
+fn quick_zooms(s: &State) -> bool {
+    let Some(q) = &s.quick else { return false };
+    !q.comments && s.store.lock().get(&q.id).is_some_and(|it| it.kind == crate::model::Kind::Image)
+}
+
 pub fn close_quick(s: &mut State) {
     if let Some(q) = s.quick.take()
         && let Some(p) = q.player
@@ -151,6 +157,28 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             if let Some(q) = s.quick.as_mut() {
                 q.comments = !q.comments;
                 q.draft = None;
+                q.fit(); // comments pin to the whole picture
+            }
+            true
+        }
+        // Zoom in Quick Look: + and - (with or without Ctrl), Ctrl+0 to fit, Ctrl+1 for actual pixels.
+        Key::Text(t) if plain && quick_zooms(s) && matches!(t.as_str(), "+" | "=" | "-" | "_") => {
+            if let Some(q) = s.quick.as_mut() {
+                q.zoom_by(if t == "-" || t == "_" { 1.0 / 1.25 } else { 1.25 });
+            }
+            true
+        }
+        Key::Command(c) if quick_zooms(s) && matches!(c, '=' | '+' | '-' | '0' | '1') => {
+            if let Some(q) = s.quick.as_mut() {
+                match c {
+                    '0' => q.fit(),
+                    '1' => {
+                        let [sw, sh, ..] = q.geom.get();
+                        q.actual_at(sw / 2.0, sh / 2.0);
+                    }
+                    '-' => q.zoom_by(1.0 / 1.25),
+                    _ => q.zoom_by(1.25),
+                }
             }
             true
         }
@@ -1203,7 +1231,7 @@ pub fn unregister_shortcuts(s: &mut State, h: &rune::AppHandle<State>) {
 pub fn maybe_check_updates(s: &mut State) {
     let hour = 3600 * 1000;
     let busy = matches!(s.update, UpdateState::Checking | UpdateState::Available(_) | UpdateState::Installing | UpdateState::Ready(_));
-    if !s.settings.check_updates || busy || crate::library::now_ms() - s.settings.last_update_check < hour {
+    if !s.settings.check_updates || busy || crate::install::is_dev_build() || crate::library::now_ms() - s.settings.last_update_check < hour {
         return;
     }
     check_updates(s, false);

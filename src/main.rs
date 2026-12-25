@@ -111,6 +111,7 @@ fn main() {
             }
         }
         None if install::is_setup_exe() => setup(),
+        None if !install::is_installed_copy() && !install::is_dev_build() => adopt(),
         _ => ui::run(),
     }
 }
@@ -132,6 +133,22 @@ fn setup() {
         }
         Err(e) => winshell::message("Kept Setup", &format!("Kept couldn't be installed.\n\n{e}"), true),
     }
+}
+
+/// Kept opened from anywhere but its install folder (an unzipped download, a copy on the
+/// desktop) installs itself and opens the installed copy, as Kept-Setup.exe does. A newer or
+/// already running installed Kept is opened instead of being replaced.
+fn adopt() {
+    let installed = install::install_dir().join("kept.exe");
+    let theirs = install::installed_version().filter(|_| installed.is_file());
+    // The installed Kept is this version or newer: open it (a running one comes to the front).
+    if theirs.as_deref().is_some_and(|v| !install::newer(env!("CARGO_PKG_VERSION"), v)) {
+        if let Err(e) = std::process::Command::new(&installed).spawn() {
+            winshell::message("Kept", &format!("Kept couldn't be opened: {e}"), true);
+        }
+        return;
+    }
+    setup();
 }
 
 /// The local API of a Kept that's running on this machine's library, if one is.

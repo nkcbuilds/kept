@@ -126,8 +126,55 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         let (iw, ih) = (it.width as f32, it.height as f32);
                         let k = (stage_w / iw).min(stage_h / ih).min(1.0);
                         let (dw, dh) = ((iw * k).floor(), (ih * k).floor());
-                        let e = e.size(dw, dh).child(el().w_full().h_full().radius(4.0).clip_rounded(4.0).pixels_fit(img.pixels(), SurfaceFit::Stretch));
-                        comment_layer(e, q, &it, dw, dh)
+                        if q.comments {
+                            let e = e.size(dw, dh).child(el().w_full().h_full().radius(4.0).clip_rounded(4.0).pixels_fit(img.pixels(), SurfaceFit::Stretch));
+                            comment_layer(e, q, &it, dw, dh)
+                        } else {
+                            // The whole stage takes the zoom gestures; the picture moves inside it.
+                            let (sw, sh) = (ww, wh - th::TITLEBAR_H);
+                            q.geom.set([sw, sh, dw, dh, k]);
+                            let z = q.zoom;
+                            let (zw, zh) = (dw * z, dh * z);
+                            let (x, y) = ((sw - zw) / 2.0 + q.pan[0], (sh - zh) / 2.0 + q.pan[1]);
+                            // Zoomed past the preview, the original file keeps it sharp. It's
+                            // drawn over the preview, which shows until it has decoded.
+                            let sharp = (z * k * iw.max(ih) > max_pt as f32 * 0.95)
+                                .then(|| file.clone().filter(|_| crate::library::draws_natively(&it.ext)).or(preview.clone()))
+                                .flatten()
+                                .map(|p| s.image(&p, 8192))
+                                .flatten()
+                                .filter(|hi| hi.error().is_none());
+                            let pic = |img: &rune::Image| el().absolute(x, y).size(zw, zh).radius(if z > 1.0 { 0.0 } else { 4.0 }).clip_rounded(if z > 1.0 { 0.0 } else { 4.0 }).pixels_fit(img.pixels(), SurfaceFit::Stretch).inert();
+                            let zoomed = z > 1.001;
+                            el()
+                                .key(format!("ql-zoom-{}", it.id))
+                                .size(sw, sh)
+                                .clip_rounded(0.0)
+                                .cursor(if zoomed { Cursor::Grab } else { Cursor::ZoomIn })
+                                .child(pic(&img))
+                                .children(sharp.map(|hi| pic(&hi)))
+                                .on_wheel(|s: &mut State, w, _| {
+                                    let Some(q) = s.quick.as_mut() else { return false };
+                                    let f = (1.0 + w.dy * 0.0035).clamp(0.5, 2.0);
+                                    q.zoom_at(q.zoom * f, w.x, w.y);
+                                    true
+                                })
+                                .on_drag(move |s: &mut State, d: &mut rune::Drag, _| {
+                                    let Some(q) = s.quick.as_mut() else { return };
+                                    match d.phase {
+                                        rune::Phase::Down => q.pan_from = q.pan,
+                                        rune::Phase::Move if q.zoom > 1.001 => {
+                                            q.pan = [q.pan_from[0] + d.dx, q.pan_from[1] + d.dy];
+                                            q.clamp_pan();
+                                        }
+                                        // A double-click toggles between the whole picture and actual pixels.
+                                        rune::Phase::Up if d.clicks == 2 && d.dx.abs() < 4.0 && d.dy.abs() < 4.0 => {
+                                            if q.zoom > 1.001 { q.fit() } else { q.actual_at(d.x, d.y) }
+                                        }
+                                        _ => {}
+                                    }
+                                })
+                        }
                     } else {
                         e.w_full().h_full().clip_rounded(4.0).pixels_fit(img.pixels(), SurfaceFit::Fit)
                     }
@@ -261,6 +308,8 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                 )
         }
     };
+    // A picture that zooms fills the whole stage edge to edge; everything else sits padded.
+    let zooms = it.kind == Kind::Image && !q.comments && it.width > 0 && it.height > 0 && it.ext != "svg";
     let meta = [
         (it.width > 0).then(|| format!("{} × {}", it.width, it.height)),
         (it.pages > 0).then(|| if it.pages == 1 { "1 page".to_string() } else { format!("{} pages", it.pages) }),
@@ -342,6 +391,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                                 if let Some(q) = s.quick.as_mut() {
                                     q.comments = !q.comments;
                                     q.draft = None;
+                                    q.fit();
                                 }
                             })
                         }))
@@ -353,12 +403,95 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .grow(1.0)
                         .min_h(0.0)
-                        .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(24.0).px(80.0).center().child(stage))
+                        .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(if zooms { 0.0 } else { 24.0 }).px(if zooms { 0.0 } else { 80.0 }).center().child(stage))
                         .children((q.comments && it.kind == Kind::Image).then(|| comments_panel(q, &it))),
                 ),
         )
         .child(nav("ql-prev", &ic::CHEVRON_LEFT, -1, Some(18.0)))
         .child(nav("ql-next", &ic::CHEVRON_RIGHT, 1, if q.comments && it.kind == Kind::Image { Some(ww - COMMENTS_W - 62.0) } else { None }))
+        .children(zooms.then(|| zoom_bar(q, ww)))
+}
+
+/// The zoom controls under a picture in Quick Look: out, the scale (press it for actual
+/// pixels or back to the whole picture), in, and Fit.
+fn zoom_bar(q: &super::QuickLook, ww: f32) -> El {
+    let k = q.geom.get()[4];
+    let pct = (k * q.zoom * 100.0).round().max(1.0);
+    let zoomed = q.zoom > 1.001;
+    let step = |key: &str, g: &'static rune::Icon, tip: &str, f: f32| {
+        el().key(key.to_string())
+            .size(30.0, 30.0)
+            .radius(8.0)
+            .center()
+            .role("button")
+            .label(tip.to_string())
+            .help(tip.to_string())
+            .cursor(Cursor::Pointer)
+            .hover_fill(Color::srgba(0xffffff1f))
+            .press_scale(0.92)
+            .child(icon(g, 14.0).color(th::white()))
+            .on_press(move |s: &mut State| {
+                if let Some(q) = s.quick.as_mut() {
+                    q.zoom_by(f);
+                }
+            })
+    };
+    let w = 200.0;
+    row()
+        .key("ql-zoom-bar")
+        .pin(Some((ww - w) / 2.0), None, None, Some(18.0))
+        .w(w)
+        .h(40.0)
+        .px(5.0)
+        .gap(2.0)
+        .items_center()
+        .radius(12.0)
+        .fill(Color::srgba(0x2a2a2ae6))
+        .border(1.0, Color::srgba(0xffffff14))
+        .shadow(8.0, 24.0, Color::srgba(0x00000080))
+        .child(step("ql-zoom-out", &ic::MINUS, "Zoom out (−)", 1.0 / 1.25))
+        .child(
+            el().key("ql-zoom-pct")
+                .grow(1.0)
+                .h(30.0)
+                .radius(8.0)
+                .center()
+                .role("button")
+                .label("Actual size")
+                .help(if zoomed { "Show the whole picture (Ctrl+0)" } else { "Actual pixels (Ctrl+1)" })
+                .cursor(Cursor::Pointer)
+                .hover_fill(Color::srgba(0xffffff1f))
+                .child(text(format!("{pct}%")).font(th::SMALL_M.features("'tnum' 1")).color(th::white()))
+                .on_press(|s: &mut State| {
+                    if let Some(q) = s.quick.as_mut() {
+                        if q.zoom > 1.001 {
+                            q.fit();
+                        } else {
+                            let [sw, sh, ..] = q.geom.get();
+                            q.actual_at(sw / 2.0, sh / 2.0);
+                        }
+                    }
+                }),
+        )
+        .child(step("ql-zoom-in", &ic::PLUS, "Zoom in (+)", 1.25))
+        .child(
+            el().key("ql-zoom-fit")
+                .h(30.0)
+                .px(10.0)
+                .radius(8.0)
+                .center()
+                .role("button")
+                .label("Fit")
+                .help("Show the whole picture (Ctrl+0)")
+                .cursor(Cursor::Pointer)
+                .hover_fill(Color::srgba(0xffffff1f))
+                .child(text("Fit").font(th::SMALL_M).color(if zoomed { th::white() } else { th::muted() }))
+                .on_press(|s: &mut State| {
+                    if let Some(q) = s.quick.as_mut() {
+                        q.fit();
+                    }
+                }),
+        )
 }
 
 const COMMENTS_W: f32 = 320.0;
@@ -1135,6 +1268,7 @@ fn plugins_tab(s: &State) -> El {
 fn about_tab(s: &State) -> El {
     use super::UpdateState as U;
     let installed_here = crate::install::is_installed_copy();
+    let dev_build = crate::install::is_dev_build();
     let status = match &s.update {
         U::Idle => "".to_string(),
         U::Checking => "Checking…".into(),
@@ -1193,14 +1327,16 @@ fn about_tab(s: &State) -> El {
         .child(
             text(if installed_here {
                 format!("Kept is installed for this Windows account in {}. Remove it from Settings › Apps like any app; your libraries stay.", crate::install::install_dir().display())
+            } else if dev_build {
+                format!("This is a development build, running from {}. It doesn't update itself; the installed Kept does.", std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string())).unwrap_or_default())
             } else {
-                "This copy of Kept runs from where you unzipped it. Install it to add Kept to the Start menu and Settings › Apps.".to_string()
+                "Kept isn't installed on this PC yet. Install it to add it to the Start menu and Settings › Apps, and to get updates.".to_string()
             })
             .font(th::SMALL.lh(18.0))
             .color(th::muted())
             .wrap(),
         )
-        .children((!installed_here).then(|| {
+        .children((!installed_here && !dev_build).then(|| {
             row().child(button("install", "Install Kept", true, |s: &mut State, tx: &mut Tx| {
                 let r = crate::install::install();
                 match r {

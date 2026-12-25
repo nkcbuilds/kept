@@ -133,11 +133,65 @@ pub struct QuickLook {
     /// The area being marked, in fractions of the picture: x, y, w, h.
     pub draft: Option<[f32; 4]>,
     pub note: TextEdit,
+    /// Zoom over the fitted size: 1 shows the whole picture.
+    pub zoom: f32,
+    /// How far the picture's centre sits from the stage's centre, in points.
+    pub pan: [f32; 2],
+    /// `pan` when the current drag began.
+    pub pan_from: [f32; 2],
+    /// The stage and fitted picture from the last frame, for keyboard zoom: stage w, h, fitted
+    /// w, h, and the fitted scale (fitted / actual pixels).
+    pub geom: std::cell::Cell<[f32; 5]>,
 }
 
 impl QuickLook {
     pub fn new(id: String, player: Option<Player>) -> QuickLook {
-        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default() }
+        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]) }
+    }
+
+    /// The most a picture zooms: 8× its actual pixels, and never less than 4× the fitted size.
+    pub fn max_zoom(&self) -> f32 {
+        let k = self.geom.get()[4];
+        if k > 0.0 { (8.0 / k).max(4.0) } else { 4.0 }
+    }
+
+    /// Zoom to `z`, keeping the point (`cx`, `cy`) on the stage still under the pointer.
+    pub fn zoom_at(&mut self, z: f32, cx: f32, cy: f32) {
+        let [sw, sh, ..] = self.geom.get();
+        let z = z.clamp(1.0, self.max_zoom());
+        let (rx, ry) = (cx - sw / 2.0, cy - sh / 2.0);
+        let f = z / self.zoom;
+        self.pan = [rx - (rx - self.pan[0]) * f, ry - (ry - self.pan[1]) * f];
+        self.zoom = z;
+        self.clamp_pan();
+    }
+
+    /// Zoom by `factor` around the stage's centre (keys and the zoom bar).
+    pub fn zoom_by(&mut self, factor: f32) {
+        let [sw, sh, ..] = self.geom.get();
+        self.zoom_at(self.zoom * factor, sw / 2.0, sh / 2.0);
+    }
+
+    /// Back to the whole picture.
+    pub fn fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan = [0.0; 2];
+    }
+
+    /// Actual pixels (or twice the size, for a picture already shown at full size), at a point.
+    pub fn actual_at(&mut self, cx: f32, cy: f32) {
+        let k = self.geom.get()[4];
+        let z = if k > 0.0 && k < 0.99 { 1.0 / k } else { 2.0 };
+        self.zoom_at(z, cx, cy);
+    }
+
+    /// Keep the picture covering the stage: no panning past its edges, and centred on an axis
+    /// where it's smaller than the stage.
+    pub fn clamp_pan(&mut self) {
+        let [sw, sh, dw, dh, _] = self.geom.get();
+        let lim = |shown: f32, stage: f32| ((shown - stage) / 2.0).max(0.0);
+        let (lx, ly) = (lim(dw * self.zoom, sw), lim(dh * self.zoom, sh));
+        self.pan = [self.pan[0].clamp(-lx, lx), self.pan[1].clamp(-ly, ly)];
     }
 }
 
@@ -827,6 +881,14 @@ pub fn run() {
                 scene_selected(s);
                 if let Some(id) = s.selection.first().cloned() {
                     s.quick = Some(QuickLook::new(id, None));
+                }
+            }),
+            ("quicklook-zoomed", |s| {
+                scene_selected(s);
+                if let Some(id) = s.selection.first().cloned() {
+                    let mut q = QuickLook::new(id, None);
+                    q.zoom = 4.0;
+                    s.quick = Some(q);
                 }
             }),
             ("comments", |s| {
