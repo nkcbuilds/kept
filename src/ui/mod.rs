@@ -825,6 +825,11 @@ fn init_state() -> State {
 fn setup(s: &mut State, waker: Waker) {
     s.images = Some(ImageCache::new(waker.clone()));
     s.waker = Some(waker);
+    // No DWM transitions on Kept's window: their crossfade can leave the old frame on screen.
+    #[cfg(windows)]
+    if !rune::is_headless() {
+        crate::winwindow::install();
+    }
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -835,6 +840,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     s.sweep_images();
     s.sync_ui_context();
+    #[cfg(windows)]
+    if !rune::is_headless() {
+        crate::winwindow::ensure();
+    }
     let (list, indices, counts) = s.list_with_indices();
     let main = col()
         .key("main")

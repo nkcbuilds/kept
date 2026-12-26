@@ -46,6 +46,9 @@ mod winshell;
 mod wicimage;
 #[cfg(windows)]
 mod winocr;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod winwindow;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
