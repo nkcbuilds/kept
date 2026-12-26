@@ -271,6 +271,8 @@ fn shell_later(line: &str) -> std::io::Result<std::process::Child> {
     let mut c = Command::new("cmd");
     let line = format!("/C ping -n 3 127.0.0.1 >nul & {line}");
     #[cfg(windows)]
+    crate::winwindow::clean_env(&mut c);
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.raw_arg(line);
@@ -431,6 +433,8 @@ fn start_after_exit(exe: &Path) {
     let script = format!("Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'");
     let mut c = Command::new("powershell");
     c.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    #[cfg(windows)]
+    crate::winwindow::clean_env(&mut c);
     hide(&mut c);
     if c.spawn().is_err() {
         // No PowerShell: the old way, a short pause then start.

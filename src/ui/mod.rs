@@ -296,6 +296,8 @@ pub struct State {
     /// The video tile being scrubbed by hovering: its id, the filmstrip frame and the position
     /// across it (0 to 1).
     pub scrub: Option<(String, u32, f32)>,
+    /// Bumped to draw the whole window again once it has settled after opening (see `settle`).
+    pub settle: u8,
     pub toasts: Vec<Toast>,
     pub toast_seq: u64,
     pub drop_hover: bool,
@@ -392,6 +394,7 @@ impl State {
             menu: None,
             hex: TextEdit::default(),
             scrub: None,
+            settle: 0,
             quick: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -894,6 +897,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_drop_hover(|s: &mut State, over, _| s.drop_hover = over)
         .on_paste_content(|s: &mut State, c, tx| s.paste(c, tx));
+    // A speck nobody can see, changed by `settle` so that frame has something to draw.
+    root = root.child(rune::el().key("settle").absolute(0.0, 0.0).size(1.0, 1.0).fill(rune::Color::srgba(0x00000001 + u32::from(s.settle & 1))).inert());
     for layer in overlay::layers(s, cx) {
         root = root.child(layer);
     }
@@ -1219,6 +1224,24 @@ pub fn run() {
     }
     let handle = app.handle();
     if !headless {
+        // A window that has just opened (or come back from the tray) draws its first frames on
+        // the CPU, hands over to the GPU, then redraws only what changes. Once in a while a
+        // panel came up half drawn after that (fields without their fills, labels on top of
+        // each other) and stayed so until something there changed. Once it has settled, the
+        // whole window is drawn again from nothing, so a stale part can't stay.
+        let h = handle.clone();
+        app = app.on_window(move |_| {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                for wait in [700, 1600] {
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
+                    h.update(|s: &mut State, tx: &mut Tx| {
+                        tx.release_damage_copy();
+                        s.settle = s.settle.wrapping_add(1);
+                    });
+                }
+            });
+        });
         crate::install::cleanup_after_update();
         crate::tray::start(handle.clone());
         let h = handle.clone();
@@ -1271,6 +1294,8 @@ pub fn run() {
         s.popover = None;
         s.handles.borrow_mut().clear();
         viewer3d::forget();
+        #[cfg(windows)]
+        crate::winwindow::reopen_on_gpu();
         let mut ctx = s.store.ui_context();
         ctx.window_open = false;
         s.store.set_ui_context(ctx);
