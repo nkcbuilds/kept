@@ -171,6 +171,29 @@ pub struct Item {
 /// How many frames a video's filmstrip holds.
 pub const STRIP_FRAMES: u32 = 12;
 
+/// How many frames across and down a video's filmstrip sheet has: more for a longer video.
+pub fn sheet_shape(duration: f64) -> (u32, u32) {
+    match duration {
+        d if d < 10.0 => (6, 4),
+        d if d < 60.0 => (8, 5),
+        d if d < 300.0 => (8, 7),
+        _ => (8, 8),
+    }
+}
+
+/// The frames across and down in the filmstrip at `path`: a sheet says so in its name
+/// (`.sheet8x5.jpg`); an older strip is one row of `STRIP_FRAMES`.
+pub fn strip_grid(path: &str) -> (u32, u32) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.split(".sheet")
+        .nth(1)
+        .and_then(|rest| rest.strip_suffix(".jpg"))
+        .and_then(|shape| shape.split_once('x'))
+        .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
+        .filter(|&(c, r): &(u32, u32)| c > 0 && r > 0 && c * r <= 256)
+        .unwrap_or((STRIP_FRAMES, 1))
+}
+
 /// A comment on an area of an item's picture. The rectangle is in fractions of the picture's
 /// width and height, so it survives any display size; `w` and `h` of 0 mark a point.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -407,4 +430,19 @@ pub struct LibraryData {
     pub folders: Vec<Folder>,
     pub smart_folders: Vec<SmartFolder>,
     pub items: Vec<Item>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filmstrip_shapes() {
+        assert_eq!(strip_grid("thumbs/AB12.sheet8x5.jpg"), (8, 5));
+        assert_eq!(strip_grid("C:\\lib\\thumbs\\AB12.sheet6x4.jpg"), (6, 4));
+        assert_eq!(strip_grid("thumbs/AB12.strip.jpg"), (STRIP_FRAMES, 1));
+        assert_eq!(strip_grid("thumbs/AB12.sheet0x4.jpg"), (STRIP_FRAMES, 1));
+        assert_eq!(sheet_shape(5.0), (6, 4));
+        assert_eq!(sheet_shape(3600.0), (8, 8));
+    }
 }

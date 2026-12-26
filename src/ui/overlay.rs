@@ -316,7 +316,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .padding(28.0)
                         .child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill))
                 }))
-                .child(
+                .children((q.player.is_none()).then(|| {
                     row()
                         .gap(14.0)
                         .items_center()
@@ -340,13 +340,19 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                             text(clock(it.duration))
                                 .font(th::BODY_M.features("'tnum' 1"))
                                 .color(th::muted()),
-                        ),
-                )
+                        )
+                }))
         }
     };
     // A picture that zooms fills the whole stage edge to edge, as does a 3D model; everything
     // else sits padded.
     let model = it.kind == Kind::File && crate::model3d::is_model(&it.ext);
+    // A video or a sound gets the timeline, with room left for it under the picture.
+    let timeline = matches!(it.kind, Kind::Video | Kind::Audio) && q.player.is_some();
+    let strip = {
+        let lib = s.store.lock();
+        it.strip.as_deref().filter(|p| p.ends_with(".jpg")).map(|p| lib.abs(p))
+    };
     let zooms = (it.kind == Kind::Image && !q.comments && it.width > 0 && it.height > 0 && it.ext != "svg") || model;
     let meta = [
         (it.width > 0).then(|| format!("{} × {}", it.width, it.height)),
@@ -441,7 +447,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .grow(1.0)
                         .min_h(0.0)
-                        .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(if zooms { 0.0 } else { 24.0 }).px(if zooms { 0.0 } else { 80.0 }).center().child(stage))
+                        .child(col().key("ql-stage").grow(1.0).min_w(0.0).h_full().padding(if zooms { 0.0 } else { 24.0 }).px(if zooms { 0.0 } else { 80.0 }).pb(if timeline { 84.0 } else if zooms { 0.0 } else { 24.0 }).center().child(stage))
                         .children((q.comments && matches!(it.kind, Kind::Image | Kind::Video)).then(|| comments_panel(q, &it))),
                 ),
         )
@@ -449,6 +455,186 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
         .child(nav("ql-next", &ic::CHEVRON_RIGHT, 1, if q.comments && it.kind == Kind::Image { Some(ww - COMMENTS_W - 62.0) } else { None }))
         .children((zooms && !model).then(|| zoom_bar(q, ww)))
         .children(model.then(|| model_bar(q, ww)))
+        .children(timeline.then(|| media_bar(s, q, &it, strip, ww, if q.comments { COMMENTS_W } else { 0.0 })))
+}
+
+/// The timeline under a video or a sound in Quick Look: play and pause, the time, a track to
+/// click or drag through (the picture follows the drag a keyframe at a time and lands on the
+/// exact frame when it ends), the length, and the sound. Over the track, a frame from the
+/// video's filmstrip shows where the pointer is.
+fn media_bar(s: &State, q: &super::QuickLook, it: &crate::model::Item, strip: Option<std::path::PathBuf>, ww: f32, panel: f32) -> El {
+    let Some(p) = q.player.clone() else { return el() };
+    let v = &q.video;
+    v.duration.set(it.duration);
+    let video = it.kind == Kind::Video;
+    let w = (ww - panel - 160.0).clamp(320.0, 860.0);
+    let side = 52.0; // the time and the length
+    let btn = 32.0;
+    let track_w = w - 12.0 - btn * 2.0 - side * 2.0 - 10.0 * 4.0;
+    v.track_w.set(track_w);
+    v.sync(&p);
+    let playing = p.is_playing();
+    let length = v.length(&p);
+    let muted = p.muted();
+    let small_btn = |key: &str, glyph: &'static rune::Icon, tip: &str, f: Box<dyn Fn(&mut State)>| {
+        el().key(key.to_string())
+            .size(btn, btn)
+            .radius(8.0)
+            .center()
+            .role("button")
+            .label(tip.to_string())
+            .help(tip.to_string())
+            .cursor(Cursor::Pointer)
+            .hover_fill(Color::srgba(0xffffff1f))
+            .press_scale(0.92)
+            .child(icon(glyph, 15.0).color(th::white()))
+            .on_press(move |s: &mut State| f(s))
+    };
+    let hover = v.hover;
+    let active = hover.is_some() || v.scrub.is_some();
+    let rail_h = if active { 6.0 } else { 4.0 };
+    let track_h = 28.0;
+    let ry = (track_h - rail_h) / 2.0;
+    let mut track = el()
+        .key("ql-track")
+        .size(track_w, track_h)
+        .cursor(Cursor::Pointer)
+        .role("slider")
+        .label("Playback position")
+        .range_value(v.at(&p).clamp(0.0, length.max(0.0)), 0.0, length.max(1e-6))
+        .range_step((length / 20.0).clamp(0.1, 5.0))
+        .on_set_value(|s: &mut State, t, _| {
+            if let Some(p) = s.quick.as_ref().and_then(|q| q.player.clone()) {
+                p.seek(t);
+            }
+        })
+        .child(el().absolute(0.0, ry).size(track_w, rail_h).radius(rail_h / 2.0).fill(Color::srgba(0xffffff2e)).inert())
+        .children(hover.map(|f| el().absolute(0.0, ry).size(track_w * f, rail_h).radius(rail_h / 2.0).fill(Color::srgba(0xffffff26)).inert()))
+        .child(el().absolute(0.0, ry).h(rail_h).live_width(&v.fill).radius(rail_h / 2.0).fill(th::accent()).inert())
+        .child(
+            el().absolute(0.0, (track_h - super::VideoUi::KNOB) / 2.0)
+                .size(super::VideoUi::KNOB, super::VideoUi::KNOB)
+                .radius(super::VideoUi::KNOB / 2.0)
+                .fill(th::white())
+                .shadow(1.0, 4.0, Color::srgba(0x00000080))
+                .opacity(if active { 1.0 } else { 0.0 })
+                .live_offset(&v.knob)
+                .inert(),
+        )
+        .on_pointer_move_local(move |s: &mut State, e, _| {
+            if let Some(q) = s.quick.as_mut() {
+                let f = (e.x / track_w).clamp(0.0, 1.0);
+                if q.video.hover.is_none_or(|h| ((h - f) * track_w).abs() >= 1.0) {
+                    q.video.hover = Some(f);
+                }
+            }
+        })
+        .on_hover_change(|s: &mut State, inside, _| {
+            if !inside && let Some(q) = s.quick.as_mut() {
+                q.video.hover = None;
+            }
+        })
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            let Some(q) = s.quick.as_mut() else { return };
+            let Some(p) = q.player.clone() else { return };
+            let len = q.video.length(&p);
+            if len <= 0.0 {
+                return;
+            }
+            let f = (d.x / track_w).clamp(0.0, 1.0);
+            let t = f as f64 * len;
+            let v = &mut q.video;
+            match d.phase {
+                rune::Phase::Down => {
+                    v.was_playing = p.is_playing();
+                    p.pause();
+                    v.scrub = Some(t);
+                    v.hover = Some(f);
+                    p.seek_fast(t);
+                    v.last_fast = Some(std::time::Instant::now());
+                }
+                rune::Phase::Move => {
+                    v.scrub = Some(t);
+                    v.hover = Some(f);
+                    // One keyframe seek at a time: a slow (software) decoder isn't flooded,
+                    // and the last frame stays up while the next one comes.
+                    let due = v.last_fast.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(40));
+                    if !p.is_seeking() || due {
+                        p.seek_fast(t);
+                        v.last_fast = Some(std::time::Instant::now());
+                    }
+                    tx.instant();
+                }
+                rune::Phase::Up => {
+                    let end = if d.cancelled() { p.time() } else { t };
+                    v.scrub = None;
+                    p.seek(end);
+                    if v.was_playing {
+                        p.play();
+                    }
+                }
+            }
+            v.sync(&p);
+        });
+    // The frame under the pointer, from the filmstrip, with its time.
+    if let Some(f) = hover {
+        let t = f as f64 * length;
+        let aspect = if it.width > 0 && it.height > 0 { it.width as f32 / it.height as f32 } else { 16.0 / 9.0 };
+        let (cw, ch) = if aspect >= 1.2 { (176.0, (176.0 / aspect).round()) } else { ((128.0 * aspect).round(), 128.0) };
+        let sheet = strip.as_deref().filter(|_| video).and_then(|p| s.sheet_image(p).map(|img| (img, crate::model::strip_grid(&p.to_string_lossy()))));
+        let mut card = col().key("ql-preview").gap(5.0).items_center().inert();
+        if let Some((img, (cols, rows))) = sheet {
+            img.warm();
+            let n = cols * rows;
+            let k = ((f * n as f32) as u32).min(n - 1);
+            let (fc, fr) = ((k % cols) as f32, (k / cols) as f32);
+            card = card.child(
+                el().size(cw, ch)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .fill(Color::srgb(0x1a1a1a))
+                    .border(1.0, Color::srgba(0xffffff24))
+                    .shadow(6.0, 18.0, Color::srgba(0x00000099))
+                    .children((img.is_resident() || rune::is_headless()).then(|| el().absolute(-fc * cw, -fr * ch).size(cw * cols as f32, ch * rows as f32).pixels_fit(img.pixels(), SurfaceFit::Stretch))),
+            );
+        }
+        let label = super::clock(t);
+        card = card.child(el().h(22.0).px(8.0).radius(6.0).center().fill(Color::srgba(0x161616e6)).child(text(label).font(th::SMALL_M.features("'tnum' 1")).color(th::white())));
+        let card_w = cw.max(60.0);
+        let card_h = if strip.is_some() && video { ch + 27.0 } else { 22.0 };
+        track = track.child(card.absolute((track_w * f - card_w / 2.0).clamp(-40.0, track_w - card_w + 40.0), -(card_h + 14.0)).w(card_w));
+    }
+    row()
+        .key("ql-media-bar")
+        .pin(Some((ww - panel - w) / 2.0), None, None, Some(18.0))
+        .w(w)
+        .h(48.0)
+        .px(6.0)
+        .gap(10.0)
+        .items_center()
+        .radius(13.0)
+        .fill(Color::srgba(0x2a2a2ae6))
+        .border(1.0, Color::srgba(0xffffff14))
+        .shadow(8.0, 24.0, Color::srgba(0x00000080))
+        .child(small_btn(
+            "ql-play",
+            if playing { &ic::PAUSE } else { &ic::PLAY },
+            if playing { "Pause (K)" } else { "Play (K)" },
+            Box::new(|s: &mut State| {
+                if let Some(p) = s.quick.as_ref().and_then(|q| q.player.clone()) {
+                    if p.is_playing() { p.pause() } else { p.play() }
+                }
+            }),
+        ))
+        .child(el().w(side).child(text("0:00").font(th::SMALL_M.features("'tnum' 1")).color(th::white()).live_text(&v.time)))
+        .child(track)
+        .child(el().w(side).child(text(super::clock(length.round())).font(th::SMALL_M.features("'tnum' 1")).color(th::muted())))
+        .child(small_btn(
+            "ql-sound",
+            if muted { &ic::MUTED } else { &ic::SOUND },
+            if muted { "Sound on (M)" } else { "Mute (M)" },
+            Box::new(|s: &mut State| super::actions::toggle_sound(s)),
+        ))
 }
 
 /// Quick Look's stage for a 3D model: the GPU draws it at an effect slot that takes the

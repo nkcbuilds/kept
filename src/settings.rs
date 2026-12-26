@@ -30,6 +30,8 @@ pub struct Settings {
     pub skipped_update: String,
     /// Describing and tagging with a model (Settings › AI).
     pub ai: AiSettings,
+    /// Videos in Quick Look play with their sound (M); off, they start muted.
+    pub video_sound: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -92,6 +94,7 @@ impl Default for Settings {
             last_update_check: 0,
             skipped_update: String::new(),
             ai: AiSettings::default(),
+            video_sound: false,
         }
     }
 }

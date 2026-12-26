@@ -50,6 +50,9 @@ pub fn open_quick(s: &mut State, id: &str) {
         lib.get(id).filter(|it| matches!(it.kind, Kind::Video | Kind::Audio)).and_then(|it| lib.file_path(it).map(|p| (p, it.kind))).map(|(p, kind)| {
             let pl = rune::Player::new(rune::MediaSource::from(p));
             pl.set_looping(kind == Kind::Video);
+            if kind == Kind::Video {
+                pl.set_muted(!s.settings.video_sound);
+            }
             pl.play();
             if let Some(w) = s.waker.clone() {
                 pl.set_waker(w);
@@ -80,6 +83,22 @@ pub fn open_quick(s: &mut State, id: &str) {
 fn quick_zooms(s: &State) -> bool {
     let Some(q) = &s.quick else { return false };
     !q.comments && s.store.lock().get(&q.id).is_some_and(|it| it.kind == crate::model::Kind::Image)
+}
+
+/// Sound on or off for videos in Quick Look, remembered for the next.
+pub fn toggle_sound(s: &mut State) {
+    let Some(p) = s.quick.as_ref().and_then(|q| q.player.clone()) else { return };
+    let muted = !p.muted();
+    p.set_muted(muted);
+    let video = s.quick.as_ref().is_some_and(|q| s.store.lock().get(&q.id).is_some_and(|it| it.kind == Kind::Video));
+    if video {
+        s.settings.video_sound = !muted;
+        s.save_settings();
+    }
+}
+
+fn quick_player(s: &State) -> Option<rune::Player> {
+    s.quick.as_ref().and_then(|q| q.player.clone())
 }
 
 fn quick_model(s: &State) -> bool {
@@ -171,6 +190,30 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         _ if s.modal.is_some() => false,
+        // A video or a sound in Quick Look: K plays and pauses, M mutes, comma and period step a
+        // frame, Shift+arrows jump 5 seconds (plain arrows still go to the next item).
+        Key::Text(t) if plain && quick_player(s).is_some() && matches!(t.as_str(), "k" | "K" | "m" | "M" | "," | "." | "<" | ">") => {
+            let p = quick_player(s).expect("checked above");
+            match t.as_str() {
+                "k" | "K" => {
+                    if p.is_playing() { p.pause() } else { p.play() }
+                }
+                "m" | "M" => toggle_sound(s),
+                "," | "<" => p.step(if m.shift { -10 } else { -1 }),
+                _ => p.step(if m.shift { 10 } else { 1 }),
+            }
+            if let Some(q) = s.quick.as_ref() {
+                q.video.sync(&p);
+            }
+            true
+        }
+        Key::Left | Key::Right if m.shift && !m.ctrl && !m.alt && quick_player(s).is_some() => {
+            let p = quick_player(s).expect("checked above");
+            let back = matches!(k.key, Key::Left);
+            let len = p.duration().unwrap_or(f64::MAX);
+            p.seek((p.time() + if back { -5.0 } else { 5.0 }).clamp(0.0, len));
+            true
+        }
         // A 3D model in Quick Look: R back to the first view, W for the wireframe.
         Key::Text(t) if plain && quick_model(s) && matches!(t.as_str(), "r" | "R" | "w" | "W") => {
             if let Some(q) = s.quick.as_mut() {

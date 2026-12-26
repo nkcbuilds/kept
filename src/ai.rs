@@ -861,21 +861,24 @@ fn jpeg(img: &image::DynamicImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A video's filmstrip (frames side by side) laid out as a grid of four across, so each frame
-/// stays big enough to read.
+/// Twelve evenly spaced frames of a video's filmstrip, laid out as a grid of four across, so
+/// each frame stays big enough to read.
 fn strip_grid(path: &Path) -> Option<Vec<u8>> {
     let strip = image::open(path).ok()?.to_rgb8();
-    let n = crate::model::STRIP_FRAMES;
-    let fw = strip.width() / n;
-    let fh = strip.height();
+    let (sc, sr) = crate::model::strip_grid(&path.to_string_lossy());
+    let fw = strip.width() / sc;
+    let fh = strip.height() / sr;
     if fw == 0 || fh == 0 {
         return None;
     }
+    let total = sc * sr;
+    let n = crate::model::STRIP_FRAMES.min(total);
     let cols = 4;
     let rows = n.div_ceil(cols);
     let mut grid = image::RgbImage::new(fw * cols, fh * rows);
     for i in 0..n {
-        let frame = image::imageops::crop_imm(&strip, i * fw, 0, fw, fh).to_image();
+        let k = (i * total + total / 2) / n; // evenly spread through the sheet
+        let frame = image::imageops::crop_imm(&strip, (k % sc) * fw, (k / sc) * fh, fw, fh).to_image();
         image::imageops::replace(&mut grid, &frame, ((i % cols) * fw) as i64, ((i / cols) * fh) as i64);
     }
     jpeg(&image::DynamicImage::ImageRgb8(grid))
@@ -897,7 +900,7 @@ fn gather(lib: &Library, it: &Item, vocabulary: &[String]) -> Gathered {
     }
     pictures.extend(it.preview.as_deref().map(|p| lib.abs(p)));
     pictures.extend(lib.thumb_path(it));
-    let strip = it.strip.as_deref().filter(|s| !s.is_empty()).map(|s| lib.abs(s));
+    let strip = it.strip.as_deref().filter(|s| s.ends_with(".jpg")).map(|s| lib.abs(s));
     let mut c = String::new();
     let kind = match it.kind {
         Kind::Image => "picture",

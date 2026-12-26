@@ -148,6 +148,91 @@ pub struct QuickLook {
     pub sharp: std::cell::Cell<bool>,
     /// A 3D model's mesh and camera.
     pub model: RefCell<Model3d>,
+    /// A video's or a sound's timeline.
+    pub video: VideoUi,
+}
+
+/// Quick Look's timeline under a video or a sound. The playhead and the time follow playback
+/// through live values, so a playing video moves them without building the view again.
+pub struct VideoUi {
+    /// Where a drag on the timeline has the playhead, in seconds.
+    pub scrub: Option<f64>,
+    /// It was playing when the drag began: it plays on when the drag ends.
+    pub was_playing: bool,
+    /// When the last fast seek went out during a drag.
+    pub last_fast: Option<std::time::Instant>,
+    /// Where the pointer is over the timeline, as a fraction of it.
+    pub hover: Option<f32>,
+    /// The timeline's width and the clip's length, from the last view.
+    pub track_w: std::cell::Cell<f32>,
+    pub duration: std::cell::Cell<f64>,
+    pub fill: rune::Live<f32>,
+    pub knob: rune::Live<[f32; 2]>,
+    pub time: rune::LiveText,
+    /// Playing at the last poll: the play button changes with it.
+    pub last_playing: bool,
+}
+
+impl Default for VideoUi {
+    fn default() -> VideoUi {
+        VideoUi {
+            scrub: None,
+            was_playing: false,
+            last_fast: None,
+            hover: None,
+            track_w: std::cell::Cell::new(0.0),
+            duration: std::cell::Cell::new(0.0),
+            fill: rune::Live::new(0.0),
+            knob: rune::Live::new([0.0; 2]),
+            time: rune::LiveText::new("0:00".to_string()),
+            last_playing: false,
+        }
+    }
+}
+
+impl VideoUi {
+    pub const KNOB: f32 = 12.0;
+
+    /// The clip's length: the player's once it knows, else the library's.
+    pub fn length(&self, p: &Player) -> f64 {
+        p.duration().filter(|d| *d > 0.0).unwrap_or(self.duration.get())
+    }
+
+    /// Where the playhead is: the drag's, else the frame on screen.
+    pub fn at(&self, p: &Player) -> f64 {
+        self.scrub.unwrap_or_else(|| p.presented_time().unwrap_or_else(|| p.time()))
+    }
+
+    /// Moves the live playhead and time to where playback is.
+    pub fn sync(&self, p: &Player) {
+        let (d, t) = (self.length(p), self.at(p));
+        let f = if d > 0.0 { (t / d).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let w = self.track_w.get();
+        self.fill.set(f * w);
+        self.knob.set([f * w - Self::KNOB / 2.0, 0.0]);
+        self.time.set(clock(t.max(0.0)));
+    }
+}
+
+/// `1:05`, `1:02:03`.
+pub fn clock(d: f64) -> String {
+    let t = d.floor() as u64;
+    if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+
+/// The playhead moves while a video plays or a seek lands: wake about 30 times a second then,
+/// and not at all otherwise.
+fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+    let Some(q) = s.quick.as_mut() else { return false };
+    let Some(p) = q.player.clone() else { return false };
+    let playing = p.is_playing();
+    if playing || p.is_seeking() {
+        tx.wake_after(std::time::Duration::from_millis(33));
+    }
+    q.video.sync(&p);
+    let changed = playing != q.video.last_playing;
+    q.video.last_playing = playing;
+    changed
 }
 
 /// A 3D model open in Quick Look.
@@ -167,7 +252,7 @@ pub struct Model3d {
 
 impl QuickLook {
     pub fn new(id: String, player: Option<Player>) -> QuickLook {
-        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]), sharp: std::cell::Cell::new(false), model: RefCell::default() }
+        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]), sharp: std::cell::Cell::new(false), model: RefCell::default(), video: VideoUi::default() }
     }
 
     /// The most a picture zooms: 8× its actual pixels, and never less than 4× the fitted size.
@@ -554,9 +639,16 @@ impl State {
         Some(e.0.clone())
     }
 
+    /// A video's filmstrip sheet at its own size (they're at most 2560 px wide). Sheets stay
+    /// decoded after the pointer leaves the tile, like thumbnails, so coming back scrubs at once.
+    pub fn sheet_image(&self, path: &std::path::Path) -> Option<Image> {
+        let scale = self.scale.get().max(1.0);
+        self.image(path, (2600.0 / scale).ceil() as u32)
+    }
+
     /// Drop full-size Quick Look handles immediately (called when Quick Look closes).
     pub fn evict_large_images(&self) {
-        self.handles.borrow_mut().retain(|(_, max_pt), _| *max_pt > 0 && *max_pt <= 800);
+        self.handles.borrow_mut().retain(|(p, max_pt), _| (*max_pt > 0 && *max_pt <= 800) || is_sheet(p));
     }
 
     /// Called once per view build: drop large handles promptly and keep grid thumbnails inside
@@ -568,8 +660,8 @@ impl State {
         self.frame.set(frame);
         let mut h = self.handles.borrow_mut();
         // Large Quick Look / full-size decodes free as soon as they're off-screen.
-        h.retain(|(_, max_pt), (_, used, _)| {
-            if *max_pt == 0 || *max_pt > 800 {
+        h.retain(|(p, max_pt), (_, used, _)| {
+            if (*max_pt == 0 || *max_pt > 800) && !is_sheet(p) {
                 frame.saturating_sub(*used) < 2
             } else {
                 true
@@ -853,6 +945,11 @@ fn setup(s: &mut State, waker: Waker) {
     }
 }
 
+/// A video's filmstrip sheet (`<id>.sheet8x5.jpg`).
+fn is_sheet(p: &std::path::Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".sheet"))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let scale = cx.env().scale.max(1.0);
     if (s.scale.get() - scale).abs() > 0.01 {
@@ -970,6 +1067,7 @@ pub fn run() {
     let spec = AppSpec::<State> {
         setup: Some(setup),
         on_key: Some(on_key),
+        poll: Some(poll),
         min_size: Some((900.0, 560.0)),
         scenes: &[
             ("default", |_| {}),

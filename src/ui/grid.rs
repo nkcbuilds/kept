@@ -120,7 +120,7 @@ fn make_cell(lib: &crate::library::Library, slot: &Slot) -> Option<Cell> {
         name: it.name.clone(),
         image,
         preview: it.preview.as_deref().map(|p| lib.abs(p)),
-        strip: it.strip.as_deref().filter(|p| !p.is_empty()).map(|p| lib.abs(p)),
+        strip: it.strip.as_deref().filter(|p| p.ends_with(".jpg")).map(|p| lib.abs(p)),
         file: lib.file_path(it),
         ext: it.ext.clone(),
         duration: it.duration,
@@ -620,17 +620,22 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
             );
         }
     }
-    // Scrubbing: where the pointer is across a video's tile picks a frame from its filmstrip.
+    // Scrubbing: where the pointer is across a video's tile picks a frame from its filmstrip,
+    // and a bar and the time follow the pointer smoothly between frames.
     if c.kind == Kind::Video
         && let Some(strip) = &c.strip
     {
-        let n = crate::model::STRIP_FRAMES;
+        let (cols, rows) = crate::model::strip_grid(&strip.to_string_lossy());
+        let n = cols * rows;
         let (id, id2) = (c.id.clone(), c.id.clone());
+        let tile_w = c.w;
         body = body
             .on_pointer_move_local(move |s: &mut State, p, _| {
                 let f = (p.x / p.w.max(1.0)).clamp(0.0, 0.999);
                 let frame = (f * n as f32) as u32;
-                if s.scrub.as_ref().map(|(i, fr, _)| (i.as_str(), *fr)) != Some((id.as_str(), frame)) {
+                // A new frame, or the pointer moved a point: the bar glides with it.
+                let moved = s.scrub.as_ref().is_none_or(|(i, fr, pf)| *i != id || *fr != frame || ((pf - f) * tile_w).abs() >= 1.0);
+                if moved {
                     s.scrub = Some((id.clone(), frame, f));
                 }
             })
@@ -639,28 +644,47 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
                     s.scrub = None;
                 }
             });
-        if let Some((_, frame, f)) = s.scrub.as_ref().filter(|(i, ..)| *i == c.id)
-            && let Some(img) = s.image(strip, 4096)
-        {
+        if let Some((_, frame, f)) = s.scrub.as_ref().filter(|(i, ..)| *i == c.id) {
             let w = c.w;
-            // Each frame covers the tile, as the thumbnail does.
-            let fa = if c.dims.0 > 0 && c.dims.1 > 0 { c.dims.0 as f32 / c.dims.1 as f32 } else { 16.0 / 9.0 };
-            let (fw, fh) = if w / h.max(1.0) > fa { (w, w / fa) } else { (h * fa, h) };
-            body = body.child(
-                el().absolute(0.0, 0.0)
-                    .size(w, h)
-                    .inert()
-                    .fill(th::tile_bg())
-                    .child(el().absolute(((w - fw) / 2.0 - *frame as f32 * fw).floor(), ((h - fh) / 2.0).floor()).size(fw * n as f32, fh).pixels_fit(img.pixels(), SurfaceFit::Stretch))
-                    .child(el().absolute(0.0, h - 3.0).size((w * f).max(3.0), 3.0).fill(th::accent())),
-            );
+            let img = s.sheet_image(strip);
+            if let Some(img) = &img {
+                img.warm();
+            }
+            // Until the sheet is on the GPU the tile keeps its thumbnail, with the bar on it.
+            let ready = img.as_ref().is_some_and(|i| i.is_resident() || rune::is_headless());
+            let mut over = el().absolute(0.0, 0.0).size(w, h).inert();
+            if ready && let Some(img) = img {
+                // Each frame covers the tile, as the thumbnail does.
+                let fa = if c.dims.0 > 0 && c.dims.1 > 0 { c.dims.0 as f32 / c.dims.1 as f32 } else { 16.0 / 9.0 };
+                let (fw, fh) = if w / h.max(1.0) > fa { (w, w / fa) } else { (h * fa, h) };
+                let (fc, fr) = ((*frame % cols) as f32, (*frame / cols) as f32);
+                over = over.fill(th::tile_bg()).clip_rounded(0.0).child(
+                    el().absolute(((w - fw) / 2.0 - fc * fw).floor(), ((h - fh) / 2.0 - fr * fh).floor())
+                        .size(fw * cols as f32, fh * rows as f32)
+                        .pixels_fit(img.pixels(), SurfaceFit::Stretch),
+                );
+            }
+            over = over.child(el().absolute(0.0, h - 3.0).size(w, 3.0).fill(Color::srgba(0xffffff33)))
+                .child(el().absolute(0.0, h - 3.0).size((w * f).max(3.0), 3.0).fill(th::accent()));
+            if c.duration > 0.0 && w >= 96.0 && h >= 64.0 {
+                // The time under the pointer, just above the bar, kept inside the tile.
+                let label = fmt_duration(c.duration * *f as f64);
+                let pw = 14.0 + 6.2 * label.len() as f32;
+                over = over.child(
+                    badge(row().absolute((w * f - pw / 2.0).clamp(6.0, (w - pw - 6.0).max(6.0)), h - 28.0))
+                        .child(text(label).font(th::TINY.features("'tnum' 1")).color(th::white())),
+                );
+            }
+            body = body.child(over);
         }
     }
     if !white_card {
         body = body.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(r).border(1.0, th::tile_line()).inert());
     }
     let small = h < 84.0 || c.w < 84.0;
-    if matches!(c.kind, Kind::Video | Kind::Audio) && !small {
+    // While scrubbing, the time under the pointer stands in for the length.
+    let scrubbing = s.scrub.as_ref().is_some_and(|(i, ..)| *i == c.id);
+    if matches!(c.kind, Kind::Video | Kind::Audio) && !small && !scrubbing {
         body = body.child(
             badge(row().absolute(8.0, h - 28.0))
                 .child(icon(if c.kind == Kind::Audio { &ic::AUDIO } else { &ic::PLAY }, if c.kind == Kind::Audio { 11.0 } else { 8.0 }).color(th::white()))

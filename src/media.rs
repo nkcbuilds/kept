@@ -707,34 +707,75 @@ fn svg_size(svg: &str) -> Option<(u32, u32)> {
     (v.len() == 4).then(|| (v[2].max(1.0) as u32, v[3].max(1.0) as u32))
 }
 
-/// A video's filmstrip: `STRIP_FRAMES` evenly spaced frames, 320 px wide each, side by side, for
-/// scrubbing by hovering its tile. Each frame is one fast seek with ffmpeg.
+/// A video's filmstrip for scrubbing: evenly spaced frames, 320 px wide each, in a grid of
+/// `cols` × `rows` (the shape is in its name, `<id>.sheet<cols>x<rows>.jpg`). Longer videos
+/// get more frames, so a pointer moving across a tile (or Quick Look's timeline) steps through
+/// them in small, even steps. Windows decodes them, reading the file once; ffmpeg is the
+/// fallback for files Windows can't open.
 pub fn make_strip(src: &Path, duration: f64, thumbs: &Path, id: &str) -> Option<String> {
-    let ff = ffmpeg()?;
     if duration <= 0.0 {
         return None;
     }
-    let n = crate::model::STRIP_FRAMES;
-    let mut frames: Vec<image::RgbImage> = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let t = duration * (i as f64 + 0.5) / n as f64;
+    let (cols, rows) = crate::model::sheet_shape(duration);
+    let n = cols * rows;
+    let times: Vec<f64> = (0..n).map(|i| duration * (i as f64 + 0.5) / n as f64).collect();
+    let frames = sheet_frames_rune(src, &times).or_else(|| sheet_frames_ffmpeg(src, &times))?;
+    let (fw, fh) = frames[0].dimensions();
+    let mut sheet = image::RgbImage::new(fw * cols, fh * rows);
+    for (i, f) in frames.iter().enumerate().take(n as usize) {
+        let f = if f.dimensions() == (fw, fh) { f.clone() } else { image::imageops::resize(f, fw, fh, image::imageops::FilterType::Triangle) };
+        let (c, r) = (i as u32 % cols, i as u32 / cols);
+        image::imageops::replace(&mut sheet, &f, (c * fw) as i64, (r * fh) as i64);
+    }
+    let name = format!("{id}.sheet{cols}x{rows}.jpg");
+    let file = std::fs::File::create(thumbs.join(&name)).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 84).encode_image(&sheet).ok()?;
+    // The old one-row strip, if this video had one.
+    let _ = std::fs::remove_file(thumbs.join(format!("{id}.strip.jpg")));
+    Some(format!("thumbs/{name}"))
+}
+
+/// The frames at `times`, decoded by Windows in one pass over the file. Exact frames, not the
+/// nearest keyframes: on a clip with keyframes seconds apart those would repeat.
+fn sheet_frames_rune(src: &Path, times: &[f64]) -> Option<Vec<image::RgbImage>> {
+    let batch = rune::Thumbnails::request(rune::MediaSource::from(src.to_path_buf()))
+        .times(times.iter().copied())
+        .max_size(320)
+        .precision(rune::ThumbnailPrecision::Exact)
+        .start();
+    batch.wait();
+    let mut out = Vec::with_capacity(times.len());
+    let mut last: Option<image::RgbImage> = None;
+    for f in batch.frames() {
+        // A frame that didn't decode (past a damaged spot) repeats the one before it.
+        let img = f.pixels().to_rgba().and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(|i| DynamicImage::ImageRgba8(i).to_rgb8());
+        match img.or_else(|| last.clone()) {
+            Some(i) => {
+                last = Some(i.clone());
+                out.push(i);
+            }
+            None => return None,
+        }
+    }
+    // Most of the frames, or it's no use.
+    (out.len() == times.len() && batch.frames().iter().filter(|f| f.error().is_none()).count() * 2 >= times.len()).then_some(out)
+}
+
+/// The frames at `times` with ffmpeg, one fast seek each.
+fn sheet_frames_ffmpeg(src: &Path, times: &[f64]) -> Option<Vec<image::RgbImage>> {
+    let ff = ffmpeg()?;
+    let mut out = Vec::with_capacity(times.len());
+    for t in times {
         let mut c = Command::new(&ff);
         c.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"]).arg(src).args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "png", "-"]);
         hide_window(&mut c);
-        let out = c.output().ok()?;
-        let img = image::load_from_memory(&out.stdout).ok()?.to_rgb8();
-        frames.push(img);
+        let o = c.output().ok()?;
+        match image::load_from_memory(&o.stdout).ok().map(|i| i.to_rgb8()).or_else(|| out.last().cloned()) {
+            Some(i) => out.push(i),
+            None => return None,
+        }
     }
-    let (fw, fh) = frames[0].dimensions();
-    let mut strip = image::RgbImage::new(fw * n, fh);
-    for (i, f) in frames.iter().enumerate() {
-        let f = if f.dimensions() == (fw, fh) { f.clone() } else { image::imageops::resize(f, fw, fh, image::imageops::FilterType::Triangle) };
-        image::imageops::replace(&mut strip, &f, (i as u32 * fw) as i64, 0);
-    }
-    let name = format!("{id}.strip.jpg");
-    let file = std::fs::File::create(thumbs.join(&name)).ok()?;
-    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 82).encode_image(&strip).ok()?;
-    Some(format!("thumbs/{name}"))
+    Some(out)
 }
 
 /// Read the text in pictures that haven't been read yet, and make filmstrips for videos that
@@ -758,13 +799,16 @@ fn start_ocr(store: &Store, epoch: u64) {
                     lib.data
                         .items
                         .iter()
-                        .filter(|it| it.kind == Kind::Video && it.strip.is_none() && it.deleted.is_none() && it.duration > 0.0 && it.thumb.is_some())
+                        // None yet, or the old one-row strip (or an old failure, from when only
+                        // ffmpeg made them): made again as a sheet.
+                        .filter(|it| it.kind == Kind::Video && it.deleted.is_none() && it.duration > 0.0 && it.thumb.is_some())
+                        .filter(|it| it.strip.as_deref().is_none_or(|p| p.is_empty() || p.ends_with(".strip.jpg")))
                         .max_by_key(|it| it.added)
                         .and_then(|it| Some((it.id.clone(), lib.file_path(it)?, it.duration, lib.root.join("thumbs"))))
                 };
                 if let Some((id, src, dur, thumbs)) = video {
-                    // An empty strip marks a video ffmpeg couldn't read, so it isn't tried again.
-                    let strip = make_strip(&src, dur, &thumbs, &id).unwrap_or_default();
+                    // "-" marks a video nothing could read, so it isn't tried again.
+                    let strip = make_strip(&src, dur, &thumbs, &id).unwrap_or_else(|| "-".to_string());
                     store.edit(|lib| {
                         if let Some(it) = lib.get_mut(&id) {
                             it.strip = Some(strip);

@@ -64,6 +64,23 @@ solid!(FILM, "film", r#"<path fill-rule="evenodd" d="M5.8 3h12.4A2.8 2.8 0 0 1 2
 solid!(PAUSE, "pause", r#"<rect x="6" y="4.5" width="4.4" height="15" rx="1.4"/><rect x="13.6" y="4.5" width="4.4" height="15" rx="1.4"/>"#);
 solid!(PLAY, "play", r#"<path d="M7.2 4.6v14.8c0 1 1.08 1.6 1.93 1.08l11.9-7.4a1.27 1.27 0 0 0 0-2.16l-11.9-7.4A1.27 1.27 0 0 0 7.2 4.6Z"/>"#);
 
+/// A speaker with its sound on, and with it off.
+pub static SOUND: Icon = Icon {
+    name: "sound",
+    view: 24.0,
+    body: concat!(
+        r#"<path fill="currentColor" d="M3.5 9.4h3.1l4.6-3.9c.6-.5 1.55-.08 1.55.72v11.56c0 .8-.95 1.22-1.55.72l-4.6-3.9H3.5A1 1 0 0 1 2.5 13.6v-3.2a1 1 0 0 1 1-1Z"/>"#,
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16 9.2a4 4 0 0 1 0 5.6"/><path d="M18.8 6.6a7.6 7.6 0 0 1 0 10.8"/></g>"#
+    ),
+};
+pub static MUTED: Icon = Icon {
+    name: "muted",
+    view: 24.0,
+    body: concat!(
+        r#"<path fill="currentColor" d="M3.5 9.4h3.1l4.6-3.9c.6-.5 1.55-.08 1.55.72v11.56c0 .8-.95 1.22-1.55.72l-4.6-3.9H3.5A1 1 0 0 1 2.5 13.6v-3.2a1 1 0 0 1 1-1Z"/>"#,
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m16.2 9.4 5 5.2"/><path d="m21.2 9.4-5 5.2"/></g>"#
+    ),
+};
 solid!(AUDIO, "audio", r#"<path d="M11 4.6a1 1 0 0 1 2 0v14.8a1 1 0 0 1-2 0Z"/><path d="M6.6 8.2a1 1 0 0 1 2 0v7.6a1 1 0 0 1-2 0Z" fill-opacity=".8"/><path d="M15.4 7a1 1 0 0 1 2 0v10a1 1 0 0 1-2 0Z" fill-opacity=".8"/><path d="M2.2 10.6a1 1 0 0 1 2 0v2.8a1 1 0 0 1-2 0Z" fill-opacity=".6"/><path d="M19.8 9.8a1 1 0 0 1 2 0v4.4a1 1 0 0 1-2 0Z" fill-opacity=".6"/>"#);
 solid!(MASONRY, "masonry", r#"<rect x="3" y="3" width="8.2" height="10" rx="2.2"/><rect x="12.8" y="3" width="8.2" height="6" rx="2.2"/><rect x="3" y="14.6" width="8.2" height="6.4" rx="2.2" fill-opacity=".6"/><rect x="12.8" y="10.6" width="8.2" height="10.4" rx="2.2" fill-opacity=".6"/>"#);
 solid!(LIST, "list", r#"<rect x="3" y="4" width="4.6" height="4.2" rx="1.4"/><rect x="9.4" y="5" width="11.6" height="2.2" rx="1.1"/><rect x="3" y="9.9" width="4.6" height="4.2" rx="1.4" fill-opacity=".8"/><rect x="9.4" y="10.9" width="11.6" height="2.2" rx="1.1" fill-opacity=".8"/><rect x="3" y="15.8" width="4.6" height="4.2" rx="1.4" fill-opacity=".6"/><rect x="9.4" y="16.8" width="11.6" height="2.2" rx="1.1" fill-opacity=".6"/>"#);
