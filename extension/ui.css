@@ -98,7 +98,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   flex-direction: column;
   overflow: hidden;
 }
-.rows { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #3a3a3a transparent; display: flex; flex-direction: column; gap: 1px; }
+.rows { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #3a3a3a transparent; display: flex; flex-direction: column; gap: 1px; }
 .row {
   display: flex;
   align-items: center;
@@ -114,11 +114,12 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   width: 100%;
   transition: background 0.1s, color 0.1s, transform 0.14s var(--ease);
 }
+.rows > * { flex: none; }
 .row * { pointer-events: none; }
 .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .row .count { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 .row:hover { background: rgba(255, 255, 255, 0.07); }
-.row.over { background: #fff; color: #111; transform: scale(1.015); }
+.row.over { background: #fff; color: #111; }
 .row.over .count { color: #777; }
 .label {
   padding: 8px 10px 5px;
@@ -146,7 +147,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   z-index: 5;
   top: 50%;
   right: 16px;
-  width: 256px;
+  width: min(256px, calc(100vw - 24px));
   max-height: min(560px, calc(100vh - 32px));
   opacity: 0;
   transform: translate(18px, -50%);
@@ -154,7 +155,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 .dock.show { opacity: 1; transform: translate(0, -50%); }
 .dock-head { display: flex; align-items: center; gap: 9px; padding: 8px 8px 10px; }
-.dock-head b { font-weight: 600; font-size: 13px; flex: 1; }
+.dock-head b { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock-head span { color: var(--muted); font-size: 11.5px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inbox-tile { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: #3a3a3a; color: #e6e6e6; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08); }
 .inbox-tile svg { width: 13px; height: 13px; }
@@ -169,8 +170,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   display: flex;
   align-items: center;
   gap: 11px;
-  min-width: 220px;
-  max-width: min(420px, calc(100vw - 32px));
+  min-width: min(220px, calc(100vw - 24px));
+  max-width: min(420px, calc(100vw - 24px));
   padding: 7px 16px 7px 7px;
   border-radius: 14px;
   background: rgba(29, 29, 29, 0.94);
@@ -207,9 +208,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   border-top-color: #fff;
   animation: spin 0.7s linear infinite;
 }
-.toast .text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.toast .text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
 .toast .title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.toast .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.toast .sub { color: var(--muted); font-size: 12px; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .toast .sub:empty { display: none; }
 .toast .check {
   margin-left: auto;
@@ -226,15 +227,65 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .toast .check[hidden] { display: none; }
 
 /* ---------- area capture ---------- */
-.region { position: fixed; inset: 0; z-index: 7; cursor: crosshair; background: rgba(0, 0, 0, 0.4); }
-.region.dragging { background: transparent; }
+.region { position: fixed; inset: 0; z-index: 7; cursor: crosshair; background: rgba(0, 0, 0, 0.4); touch-action: none; user-select: none; -webkit-user-select: none; }
+.region.has { background: transparent; }
 .region .box {
   position: fixed;
   display: none;
-  border-radius: 2px;
+  cursor: move;
   outline: 1.5px solid #fff;
-  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.4);
+  outline-offset: 0;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45);
 }
+/* A faint thirds grid while you draw or adjust, to line things up. */
+.region .box::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+  background:
+    linear-gradient(to right, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.28) calc(33.333% - 0.5px), rgba(255, 255, 255, 0.28) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), rgba(255, 255, 255, 0.28) calc(66.666% - 0.5px), rgba(255, 255, 255, 0.28) calc(66.666% + 0.5px), transparent calc(66.666% + 0.5px)),
+    linear-gradient(to bottom, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.28) calc(33.333% - 0.5px), rgba(255, 255, 255, 0.28) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), rgba(255, 255, 255, 0.28) calc(66.666% - 0.5px), rgba(255, 255, 255, 0.28) calc(66.666% + 0.5px), transparent calc(66.666% + 0.5px));
+}
+.region[data-mode] .box::before { opacity: 1; }
+.region .box.small::before { display: none; }
+/* Handles: small white marks you see, with a larger area you can grab. */
+.region .hdl { position: absolute; width: 20px; height: 20px; margin: -10px 0 0 -10px; display: none; }
+.region.editing .hdl, .region[data-mode^='resize'] .hdl { display: block; }
+.region .hdl::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  transform: translate(-50%, -50%);
+  border-radius: 2.5px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+.region .hdl[data-h='n']::after, .region .hdl[data-h='s']::after { width: 16px; height: 5px; border-radius: 3px; }
+.region .hdl[data-h='e']::after, .region .hdl[data-h='w']::after { width: 5px; height: 16px; border-radius: 3px; }
+.region .hdl[data-h='nw'] { left: 0; top: 0; cursor: nwse-resize; }
+.region .hdl[data-h='n'] { left: 50%; top: 0; cursor: ns-resize; }
+.region .hdl[data-h='ne'] { left: 100%; top: 0; cursor: nesw-resize; }
+.region .hdl[data-h='e'] { left: 100%; top: 50%; cursor: ew-resize; }
+.region .hdl[data-h='se'] { left: 100%; top: 100%; cursor: nwse-resize; }
+.region .hdl[data-h='s'] { left: 50%; top: 100%; cursor: ns-resize; }
+.region .hdl[data-h='sw'] { left: 0; top: 100%; cursor: nesw-resize; }
+.region .hdl[data-h='w'] { left: 0; top: 50%; cursor: ew-resize; }
+/* On a small box only the corners, so the edges stay grabbable. */
+.region .box.small .hdl[data-h='n'], .region .box.small .hdl[data-h='s'],
+.region .box.small .hdl[data-h='e'], .region .box.small .hdl[data-h='w'] { display: none; }
+/* While dragging, the whole layer keeps the drag's cursor. */
+.region[data-mode='draw'], .region[data-mode='draw'] * { cursor: crosshair !important; }
+.region[data-mode='move'], .region[data-mode='move'] * { cursor: move !important; }
+.region[data-mode='resize-nw'], .region[data-mode='resize-nw'] *, .region[data-mode='resize-se'], .region[data-mode='resize-se'] * { cursor: nwse-resize !important; }
+.region[data-mode='resize-ne'], .region[data-mode='resize-ne'] *, .region[data-mode='resize-sw'], .region[data-mode='resize-sw'] * { cursor: nesw-resize !important; }
+.region[data-mode='resize-n'], .region[data-mode='resize-n'] *, .region[data-mode='resize-s'], .region[data-mode='resize-s'] * { cursor: ns-resize !important; }
+.region[data-mode='resize-e'], .region[data-mode='resize-e'] *, .region[data-mode='resize-w'], .region[data-mode='resize-w'] * { cursor: ew-resize !important; }
 .region .size {
   position: fixed;
   display: none;
@@ -245,6 +296,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
 }
 .region .hint {
   position: fixed;
@@ -254,6 +307,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   display: flex;
   align-items: center;
   gap: 10px;
+  max-width: calc(100% - 16px);
   height: 38px;
   padding: 0 8px 0 14px;
   border-radius: 12px;
@@ -261,10 +315,32 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   box-shadow: inset 0 0 0 0.5px var(--line-strong), 0 12px 32px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
   animation: drop 0.24s var(--ease);
 }
+.region .hint span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.region .hint.gone { display: none; }
 .region .hint svg { width: 15px; height: 15px; color: var(--muted); }
-.region .hint kbd { font: 600 11px var(--font); color: var(--muted); background: #333; border-radius: 6px; padding: 3px 7px; }
+.region .hint kbd { font: 600 11px var(--font); color: var(--muted); background: #333; border-radius: 6px; padding: 3px 7px; flex: none; }
+.region .bar {
+  position: fixed;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 13px;
+  background: rgba(29, 29, 29, 0.94);
+  backdrop-filter: blur(24px) saturate(1.6);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong), 0 16px 44px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.25);
+  cursor: default;
+  animation: rise 0.18s var(--ease);
+}
+.region .bar .pick { height: 30px; max-width: 200px; min-width: 0; gap: 6px; padding: 0 8px 0 10px; border-radius: 9px; }
+.region .bar .pick .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.region .bar .ghost { flex: none; white-space: nowrap; }
+.region .bar .primary { height: 30px; padding: 0 14px; border-radius: 9px; flex: none; white-space: nowrap; }
 @keyframes drop { from { opacity: 0; transform: translate(-50%, -6px); } }
 
 /* ---------- batch picker ---------- */
@@ -281,8 +357,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 @keyframes fade { from { opacity: 0; } }
 .sheet {
-  width: min(960px, calc(100vw - 48px));
-  max-height: min(760px, calc(100vh - 48px));
+  width: min(960px, calc(100vw - 24px));
+  max-height: min(760px, calc(100vh - 24px));
   display: flex;
   flex-direction: column;
   border-radius: 18px;
@@ -292,14 +368,18 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   animation: rise 0.26s var(--ease);
 }
 @keyframes rise { from { opacity: 0; transform: translateY(10px) scale(0.985); } }
-.sheet-head { display: flex; align-items: center; gap: 12px; padding: 16px 14px 12px 20px; }
-.sheet-head .t { font-size: 15px; font-weight: 650; flex: none; }
-.sheet-head .c { color: var(--muted); font-size: 12.5px; flex: 1; }
-.seg { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: #2a2a2a; }
-.seg button { height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12px; font-weight: 600; color: #bdbdbd; transition: background 0.12s, color 0.12s; }
+.sheet-head { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 16px 56px 12px 20px; }
+/* Close stays in the top-right corner however the rest wraps. */
+.sheet-head .x { position: absolute; top: 16px; right: 14px; }
+.sheet-head .t { font-size: 15px; font-weight: 650; flex: none; white-space: nowrap; }
+.sheet-head .c { color: var(--muted); font-size: 12.5px; flex: 1 1 80px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-head > * { flex-shrink: 0; }
+.sheet-head > .c { flex-shrink: 1; }
+.seg { display: flex; flex: none; gap: 2px; padding: 2px; border-radius: 9px; background: #2a2a2a; }
+.seg button { white-space: nowrap; height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12px; font-weight: 600; color: #bdbdbd; transition: background 0.12s, color 0.12s; }
 .seg button:hover { color: #fff; }
 .seg button.on { background: #fff; color: #111; }
-.ghost { height: 30px; padding: 0 12px; border-radius: 9px; font-size: 12.5px; font-weight: 600; color: #e6e6e6; transition: background 0.12s; }
+.ghost { white-space: nowrap; height: 30px; padding: 0 12px; border-radius: 9px; font-size: 12.5px; font-weight: 600; color: #e6e6e6; transition: background 0.12s; }
 .ghost:hover { background: rgba(255, 255, 255, 0.08); }
 .ghost.on { background: rgba(255, 210, 63, 0.16); color: #ffd23f; }
 .x { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--muted); transition: background 0.12s, color 0.12s; }
@@ -311,7 +391,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   overflow-y: auto;
   padding: 4px 20px 20px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(168px, 100%), 1fr));
   grid-auto-rows: 168px;
   gap: 10px;
   scrollbar-width: thin;
@@ -382,8 +462,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 .cell .kind svg { width: 10px; height: 10px; }
 .empty { grid-column: 1 / -1; align-self: center; text-align: center; color: var(--muted); padding: 48px 0; }
-.sheet-foot { display: flex; align-items: center; gap: 10px; padding: 12px 14px 14px 20px; border-top: 1px solid var(--line); }
-.sheet-foot .status { flex: 1; color: var(--muted); font-size: 12.5px; }
+.sheet-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px 14px 20px; border-top: 1px solid var(--line); }
+.sheet-foot .status { flex: 1 1 120px; min-width: 0; color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pick {
   display: flex;
   align-items: center;
@@ -394,11 +474,12 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   background: #2a2a2a;
   font-size: 13px;
   font-weight: 500;
-  max-width: 240px;
+  max-width: min(240px, 100%);
+  min-width: 0;
   transition: background 0.12s;
 }
 .pick:hover { background: #323232; }
-.pick .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick > svg { width: 14px; height: 14px; color: var(--muted); }
 .primary {
   height: 34px;
@@ -408,6 +489,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   color: #111;
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
+  flex: none;
   transition: opacity 0.12s, transform 0.1s;
 }
 .primary:hover { opacity: 0.92; }
@@ -440,9 +523,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   box-shadow: inset 0 0 0 0.5px var(--line-strong), 0 6px 18px rgba(0, 0, 0, 0.3);
   font-size: 12px;
   white-space: nowrap;
+  max-width: calc(100vw - 16px);
+  overflow: hidden;
 }
-.pick-tag b { font-weight: 600; }
-.pick-tag span { color: var(--muted); font: 500 11px ui-monospace, 'Cascadia Mono', Consolas, monospace; }
+.pick-tag b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pick-tag span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font: 500 11px ui-monospace, 'Cascadia Mono', Consolas, monospace; }
 .pick-hint {
   position: fixed;
   z-index: 8;
@@ -460,8 +545,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   box-shadow: inset 0 0 0 0.5px var(--line-strong), 0 12px 32px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   white-space: nowrap;
+  max-width: calc(100vw - 16px);
+  overflow: hidden;
   animation: drop 0.24s var(--ease);
 }
+@media (max-width: 520px) { .pick-hint .dim { display: none; } }
 .pick-hint svg { width: 15px; height: 15px; color: var(--accent); }
 .pick-hint .dim { color: var(--muted); display: flex; align-items: center; gap: 4px; }
 .pick-hint kbd { font: 600 11px var(--font); color: var(--muted); background: #333; border-radius: 6px; padding: 3px 7px; }

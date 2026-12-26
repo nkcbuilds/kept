@@ -234,8 +234,11 @@
     if (!current || !hover) return;
     const r = current.el.getBoundingClientRect();
     const vw = document.documentElement.clientWidth;
-    hover.style.top = `${Math.max(8, Math.min(r.top + 10, r.bottom - 42))}px`;
-    hover.style.right = `${Math.max(8, vw - Math.min(r.right, vw) + 10)}px`;
+    const vh = document.documentElement.clientHeight || innerHeight;
+    const w = hover.offsetWidth || 110;
+    const top = Math.min(r.top + 10, r.bottom - 42);
+    hover.style.top = `${Math.max(8, Math.min(top, vh - 40))}px`;
+    hover.style.right = `${Math.max(8, Math.min(vw - Math.min(r.right, vw) + 10, vw - w - 8))}px`;
   }
   function showHover(m) {
     if (!current || current.el !== m.el || current.src !== m.src) {
@@ -378,9 +381,17 @@
     m.appendChild(rows);
     const r = anchor.getBoundingClientRect();
     const vw = document.documentElement.clientWidth;
-    m.style.right = `${Math.max(8, vw - r.right)}px`;
-    if (above) {
-      m.style.bottom = `${window.innerHeight - r.top + 6}px`;
+    const vh = document.documentElement.clientHeight || innerHeight;
+    // Right-aligned with the button, but never off the left edge.
+    m.style.right = `${Math.max(8, Math.min(vw - r.right, vw - 232 - 8))}px`;
+    // Below the button, or above it when that has more room; as tall as the room allows.
+    const below = vh - r.bottom - 14;
+    const aboveRoom = r.top - 14;
+    const want = Math.min(420, 44 + (list.length + 1) * 35);
+    const up = above ? aboveRoom >= Math.min(want, 160) || aboveRoom > below : below < want && aboveRoom > below;
+    m.style.maxHeight = `${Math.max(120, Math.min(420, up ? aboveRoom : below))}px`;
+    if (up) {
+      m.style.bottom = `${vh - r.top + 6}px`;
       m.style.transformOrigin = 'bottom right';
     } else m.style.top = `${r.bottom + 6}px`;
     ui().appendChild(m);
@@ -444,7 +455,7 @@
     target(inboxRow(), '');
     if (list.length) {
       rows.appendChild(h('div', 'label', 'Collections'));
-      list.slice(0, 60).forEach((f, i) => target(folderRow(f, i), f.id));
+      list.forEach((f, i) => target(folderRow(f, i), f.id));
     }
     dock.appendChild(rows);
     ui().appendChild(dock);
@@ -477,59 +488,261 @@
   on(document, 'dragend', () => setTimeout(closeDock, 60), true);
 
   // ---------- area capture ----------
+  // Drag out an area, then adjust it: drag the edges or corners to resize, drag inside to
+  // move, arrow keys to nudge (Shift for 10px, Alt to resize). Enter, a double-click or
+  // Save captures it; Esc or Cancel leaves. Dragging outside the box starts a new one.
   let region = null;
-  function regionSelect() {
+  async function regionSelect(preset = '') {
     if (region) return;
     hideHover(true);
-    region = h('div', 'region', `<div class="hint">${ICON.area}<span>Drag to capture an area</span><kbd>Esc</kbd></div><div class="box"></div><div class="size"></div>`);
+    closeMenu();
+    const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+    region = h(
+      'div',
+      'region',
+      `<div class="hint">${ICON.area}<span>Drag to select an area</span><kbd>Esc</kbd></div>` +
+        `<div class="box">${HANDLES.map((d) => `<i class="hdl" data-h="${d}"></i>`).join('')}</div>` +
+        `<div class="size"></div>` +
+        `<div class="bar"><button class="pick" title="Choose a collection"><span class="where"></span>${ICON.chevron}</button>` +
+        `<button class="ghost cancel" title="Cancel (Esc)">Cancel</button>` +
+        `<button class="primary save" title="Capture (Enter)">Capture</button></div>`,
+    );
+    const L = ui();
+    L.appendChild(region);
     const box = region.querySelector('.box');
     const size = region.querySelector('.size');
     const hint = region.querySelector('.hint');
-    ui().appendChild(region);
-    let start = null;
+    const bar = region.querySelector('.bar');
+    const where = region.querySelector('.where');
+
+    let folder = preset || '';
+    const nameFolder = async () => {
+      if (!folder) return (where.textContent = 'Inbox');
+      const f = (await folders()).find((x) => x.id === folder);
+      where.textContent = f ? f.name : 'Inbox';
+    };
+    nameFolder();
+
+    let sel = null; // { x, y, w, h } in viewport CSS pixels
+    let drag = null; // { mode: 'draw' | 'move' | 'resize', handle, x0, y0, orig, id }
+    const MIN = 8;
+    const vw = () => document.documentElement.clientWidth || innerWidth;
+    const vh = () => document.documentElement.clientHeight || innerHeight;
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+    function layout() {
+      const editing = !!sel && !drag;
+      region.classList.toggle('has', !!sel);
+      region.classList.toggle('editing', editing);
+      if (!sel) {
+        box.style.display = size.style.display = bar.style.display = 'none';
+        return;
+      }
+      const W = vw();
+      const H = vh();
+      const { x, y, w, h: hh } = sel;
+      Object.assign(box.style, { display: 'block', left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${hh}px` });
+      box.classList.toggle('small', w < 48 || hh < 48);
+
+      // The size, above the box's top-left corner, or just inside it at the top of the window.
+      size.textContent = `${Math.round(w)} × ${Math.round(hh)}`;
+      size.style.display = 'block';
+      const sw = size.offsetWidth;
+      const sh = size.offsetHeight;
+      size.style.left = `${clamp(x, 8, W - sw - 8)}px`;
+      size.style.top = `${y - sh - 8 >= 8 ? y - sh - 8 : y + 8}px`;
+
+      // The toolbar: below the box's right edge, above it when there's no room, else inside.
+      bar.style.display = editing ? 'flex' : 'none';
+      if (editing) {
+        const bw = bar.offsetWidth;
+        const bh = bar.offsetHeight;
+        let top = y + hh + 10;
+        if (top + bh > H - 8) top = y - bh - 10;
+        if (top < 8) top = Math.min(H - bh - 8, y + hh - bh - 10);
+        bar.style.left = `${clamp(x + w - bw, 8, W - bw - 8)}px`;
+        bar.style.top = `${clamp(top, 8, H - bh - 8)}px`;
+      }
+    }
+
     const done = () => {
-      if (region) region.remove();
+      if (!region) return;
+      closeMenu();
+      region.remove();
       region = null;
       window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', onResize, true);
     };
-    const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        done();
+
+    async function confirm() {
+      if (!sel || sel.w < MIN || sel.h < MIN) return;
+      const W = vw();
+      const H = vh();
+      const x = clamp(sel.x, 0, W);
+      const y = clamp(sel.y, 0, H);
+      const rect = {
+        x,
+        y,
+        w: clamp(sel.x + sel.w, 0, W) - x,
+        h: clamp(sel.y + sel.h, 0, H) - y,
+        viewW: W,
+        viewH: H,
+        dpr: window.devicePixelRatio || 1,
+      };
+      const v = window.visualViewport;
+      if (v && v.scale && Math.abs(v.scale - 1) > 0.001) rect.vv = { x: v.offsetLeft, y: v.offsetTop, scale: v.scale };
+      const chosen = folder;
+      done();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const res = await send({ type: 'region-selected', rect, folder: chosen });
+      if (!res || !res.ok) showToast({ title: 'Capture failed', sub: (res && res.error) || '', state: 'err' });
+    }
+
+    // ---- pointer ----
+    region.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const t = e.target;
+      if (t.closest('.bar')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (menu) closeMenu();
+      const hdl = t.closest('.hdl');
+      const inside = t.closest('.box');
+      const mode = hdl ? 'resize' : inside && sel ? 'move' : 'draw';
+      drag = { mode, handle: hdl ? hdl.dataset.h : '', x0: e.clientX, y0: e.clientY, orig: sel && { ...sel }, id: e.pointerId, moved: false };
+      region.setPointerCapture(e.pointerId);
+      region.dataset.mode = mode === 'resize' ? `resize-${drag.handle}` : mode;
+      hint.classList.add('gone');
+    });
+    region.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      e.preventDefault();
+      const W = vw();
+      const H = vh();
+      const cx = clamp(e.clientX, 0, W);
+      const cy = clamp(e.clientY, 0, H);
+      if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 3) return;
+      drag.moved = true;
+      if (drag.mode === 'draw') {
+        const x0 = clamp(drag.x0, 0, W);
+        const y0 = clamp(drag.y0, 0, H);
+        sel = { x: Math.min(x0, cx), y: Math.min(y0, cy), w: Math.abs(cx - x0), h: Math.abs(cy - y0) };
+      } else if (drag.mode === 'move') {
+        const o = drag.orig;
+        sel = { ...o, x: clamp(o.x + e.clientX - drag.x0, 0, W - o.w), y: clamp(o.y + e.clientY - drag.y0, 0, H - o.h) };
+      } else {
+        // Edges follow the pointer; dragging past the opposite edge flips the box over.
+        const o = drag.orig;
+        let l = o.x;
+        let t = o.y;
+        let r = o.x + o.w;
+        let b = o.y + o.h;
+        const hd = drag.handle;
+        if (hd.includes('w')) l = cx;
+        if (hd.includes('e')) r = cx;
+        if (hd.includes('n')) t = cy;
+        if (hd.includes('s')) b = cy;
+        sel = { x: Math.min(l, r), y: Math.min(t, b), w: Math.abs(r - l), h: Math.abs(b - t) };
       }
+      layout();
+    });
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const d = drag;
+      drag = null;
+      delete region.dataset.mode;
+      try {
+        region.releasePointerCapture(e.pointerId);
+      } catch {}
+      // A click without a drag outside the box keeps the old selection.
+      if (d.mode === 'draw' && !d.moved) sel = d.orig;
+      if (sel && (sel.w < MIN || sel.h < MIN)) sel = d.mode === 'draw' ? d.orig : sel;
+      if (sel && (sel.w < MIN || sel.h < MIN)) sel = null;
+      if (!sel) hint.classList.remove('gone');
+      layout();
+    };
+    region.addEventListener('pointerup', endDrag);
+    region.addEventListener('pointercancel', endDrag);
+    region.addEventListener('dblclick', (e) => {
+      if (sel && e.target.closest('.box')) {
+        e.preventDefault();
+        confirm();
+      }
+    });
+    // The page shouldn't scroll under the selection: what's captured is what's on screen.
+    region.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
+    region.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // ---- toolbar ----
+    for (const b of bar.querySelectorAll('button')) b.addEventListener('pointerdown', (e) => e.stopPropagation());
+    bar.querySelector('.cancel').addEventListener('click', (e) => {
+      e.stopPropagation();
+      done();
+    });
+    bar.querySelector('.save').addEventListener('click', (e) => {
+      e.stopPropagation();
+      confirm();
+    });
+    const pickBtn = bar.querySelector('.pick');
+    pickBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (menu) return closeMenu();
+      const r = bar.getBoundingClientRect();
+      openMenu(pickBtn, (id) => {
+        folder = id;
+        nameFolder();
+      }, { above: r.bottom + 260 > vh() });
+    });
+
+    // ---- keyboard ----
+    const onKey = (e) => {
+      if (!region) return;
+      const k = e.key;
+      const nudge = k.startsWith('Arrow');
+      if (k !== 'Escape' && k !== 'Enter' && !nudge) return;
+      if (menu && k !== 'Escape') return; // the menu has the keys
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (k === 'Escape') {
+        if (menu) return closeMenu();
+        if (drag) {
+          sel = drag.orig;
+          drag = null;
+          delete region.dataset.mode;
+          return layout();
+        }
+        return done();
+      }
+      if (k === 'Enter') return confirm();
+      if (!sel || drag) return;
+      const step = e.shiftKey ? 10 : 1;
+      const dx = k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0;
+      const dy = k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0;
+      const W = vw();
+      const H = vh();
+      if (e.altKey) {
+        sel.w = clamp(sel.w + dx, MIN, W - sel.x);
+        sel.h = clamp(sel.h + dy, MIN, H - sel.y);
+      } else {
+        sel.x = clamp(sel.x + dx, 0, W - sel.w);
+        sel.y = clamp(sel.y + dy, 0, H - sel.h);
+      }
+      layout();
     };
     window.addEventListener('keydown', onKey, true);
-    const rectFrom = (e) => ({
-      x: Math.min(start.x, e.clientX),
-      y: Math.min(start.y, e.clientY),
-      w: Math.abs(e.clientX - start.x),
-      h: Math.abs(e.clientY - start.y),
-    });
-    region.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      start = { x: e.clientX, y: e.clientY };
-      hint.style.display = 'none';
-      region.classList.add('dragging');
-    });
-    region.addEventListener('mousemove', (e) => {
-      if (!start) return;
-      const r = rectFrom(e);
-      Object.assign(box.style, { display: 'block', left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
-      size.textContent = `${Math.round(r.w)} × ${Math.round(r.h)}`;
-      size.style.display = r.w > 2 && r.h > 2 ? 'block' : 'none';
-      const below = r.y + r.h + 30 < window.innerHeight;
-      size.style.left = `${Math.max(8, r.x + r.w - size.offsetWidth)}px`;
-      size.style.top = below ? `${r.y + r.h + 8}px` : `${r.y + r.h - 28}px`;
-    });
-    region.addEventListener('mouseup', async (e) => {
-      if (!start) return;
-      const rect = { ...rectFrom(e), dpr: window.devicePixelRatio || 1 };
-      done();
-      if (rect.w < 8 || rect.h < 8) return;
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const res = await send({ type: 'region-selected', rect });
-      if (!res || !res.ok) showToast({ title: 'Capture failed', sub: (res && res.error) || '', state: 'err' });
-    });
+    const onResize = () => {
+      if (!sel) return;
+      const W = vw();
+      const H = vh();
+      sel.w = Math.min(sel.w, W);
+      sel.h = Math.min(sel.h, H);
+      sel.x = clamp(sel.x, 0, W - sel.w);
+      sel.y = clamp(sel.y, 0, H - sel.h);
+      layout();
+    };
+    window.addEventListener('resize', onResize, true);
+    layout();
   }
 
   // ---------- full-page capture ----------
@@ -993,7 +1206,7 @@
         toastFrom(msg);
         break;
       case 'kept-region':
-        regionSelect();
+        regionSelect(msg.folder || '');
         break;
       case 'kept-batch':
         openBatch();

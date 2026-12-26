@@ -196,13 +196,21 @@ async function bitmapOf(dataUrl) {
   return createImageBitmap(await (await fetch(dataUrl)).blob());
 }
 
-async function cropDataUrl(dataUrl, rect, dpr) {
+// Cuts the area chosen in the page out of a capture of the visible tab. `rect` is in CSS
+// pixels of the layout viewport; a pinch zoom (`rect.vv`) maps it onto the visual one.
+async function cropDataUrl(dataUrl, rect) {
   const bmp = await bitmapOf(dataUrl);
   try {
-    const sx = Math.max(0, Math.round(rect.x * dpr));
-    const sy = Math.max(0, Math.round(rect.y * dpr));
-    const sw = Math.min(bmp.width - sx, Math.round(rect.w * dpr));
-    const sh = Math.min(bmp.height - sy, Math.round(rect.h * dpr));
+    const scale = rect.viewH ? captureScale(bmp, rect) : rect.dpr || 1;
+    const vv = rect.vv || { x: 0, y: 0, scale: 1 };
+    const px = (v, o) => ((v - o) * vv.scale) * scale;
+    // Each edge is clamped on its own, so an area running off the window doesn't shift.
+    const sx = Math.max(0, Math.min(bmp.width, Math.round(px(rect.x, vv.x))));
+    const sy = Math.max(0, Math.min(bmp.height, Math.round(px(rect.y, vv.y))));
+    const ex = Math.max(0, Math.min(bmp.width, Math.round(px(rect.x + rect.w, vv.x))));
+    const ey = Math.max(0, Math.min(bmp.height, Math.round(px(rect.y + rect.h, vv.y))));
+    const sw = ex - sx;
+    const sh = ey - sy;
     if (sw < 4 || sh < 4) throw new Error('Selection is too small');
     const c = new OffscreenCanvas(sw, sh);
     c.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
@@ -329,7 +337,7 @@ async function captureVisible(tab, extra = {}) {
 async function startRegion(tab, extra = {}) {
   await chrome.storage.session.set({ pendingRegion: { tabId: tab.id, extra } });
   await ensureContent(tab);
-  await tell(tab.id, { type: 'kept-region' });
+  await tell(tab.id, { type: 'kept-region', folder: (extra.folders && extra.folders[0]) || '' });
 }
 
 // Scroll the page a screen at a time, capture each, and stitch them on a canvas. The
@@ -675,10 +683,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       case 'region-selected': {
         const { pendingRegion } = await chrome.storage.session.get('pendingRegion');
-        const extra = (pendingRegion && pendingRegion.extra) || {};
-        await chrome.storage.session.remove('pendingRegion');
-        await sleep(80); // let the overlay disappear
-        const data = await cropDataUrl(await captureTab(tab), msg.rect, msg.rect.dpr || 1);
+        // Only this tab's request carries its options: another tab may have started one since.
+        const mine = pendingRegion && pendingRegion.tabId === tab.id;
+        const base = (mine && pendingRegion.extra) || {};
+        if (mine) await chrome.storage.session.remove('pendingRegion');
+        // The collection picked in the area tool wins; Inbox there means no collection.
+        const { folders: _f, ...rest } = base;
+        const extra = msg.folder ? { ...rest, folders: [msg.folder] } : rest;
+        const data = await cropDataUrl(await captureTab(tab), msg.rect);
         return saveScreenshot(tab, data, extra, 'capture');
       }
       case 'element-capture':

@@ -30,16 +30,21 @@ body {
   font-feature-settings: 'cv11' 1, 'ss01' 1;
   overflow: hidden;
   position: relative;
+  /* A popup can be at most 600px tall: the form scrolls inside it, never off the bottom. */
+  max-height: 600px;
+  display: flex;
+  flex-direction: column;
 }
 button, input, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
 button { background: none; border: 0; cursor: pointer; }
 input, textarea { outline: none; }
 
 /* ---------- header ---------- */
-header { display: flex; align-items: center; gap: 9px; height: 52px; padding: 0 10px 0 16px; }
+header { flex: none; display: flex; align-items: center; gap: 9px; height: 52px; padding: 0 10px 0 16px; }
 .logo svg { width: 22px; height: 22px; }
 .brand { font-weight: 650; font-size: 14px; flex: 1; }
 .status {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -60,7 +65,7 @@ header { display: flex; align-items: center; gap: 9px; height: 52px; padding: 0 
 .icon-btn:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
 .icon-btn svg { width: 16px; height: 16px; }
 
-main { padding: 0 16px 16px; }
+main { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 16px 16px; scrollbar-width: thin; scrollbar-color: #3a3a3a transparent; }
 
 /* ---------- page preview ---------- */
 .preview {
@@ -159,7 +164,7 @@ main { padding: 0 16px 16px; }
 }
 .select .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select > svg { width: 14px; height: 14px; color: var(--muted); }
-.tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 34px; padding: 4px 6px; cursor: text; }
+.tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 34px; max-height: 92px; overflow-y: auto; padding: 4px 6px; cursor: text; scrollbar-width: thin; }
 .tokens:focus-within, textarea:focus { border-color: var(--accent); background: var(--field); }
 .tokens input { flex: 1; min-width: 70px; height: 24px; border: 0; background: none; padding: 0 3px; font-size: 13px; }
 .tok {
@@ -168,13 +173,16 @@ main { padding: 0 16px 16px; }
   gap: 3px;
   height: 24px;
   padding: 0 4px 0 8px;
+  max-width: 100%;
+  min-width: 0;
   border-radius: 7px;
   background: #3a3a3a;
   font-size: 12px;
   font-weight: 600;
   animation: pop 0.16s var(--ease);
 }
-.tok button { width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; color: #aaa; }
+.tok > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tok button { flex: none; width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; color: #aaa; }
 .tok button:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
 .tok svg { width: 10px; height: 10px; }
 @keyframes pop { from { transform: scale(0.85); opacity: 0; } }
@@ -207,6 +215,8 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
 .primary:active { transform: scale(0.985); }
 .primary:disabled { cursor: default; }
 .primary.small { width: auto; height: 34px; padding: 0 18px; font-size: 13px; }
+#save { padding: 0 64px; }
+#save-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .save-ic svg { width: 15px; height: 15px; }
 .primary kbd { position: absolute; right: 12px; font: 600 11px 'Kept Inter', system-ui, sans-serif; color: #8a8a8a; letter-spacing: 0.02em; }
 .primary.busy { opacity: 0.85; }
@@ -214,7 +224,7 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
 .primary.done { background: var(--ok); color: #fff; }
 .primary.done kbd { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.msg { margin-top: 8px; padding: 8px 10px; border-radius: 9px; font-size: 12px; background: rgba(255, 69, 58, 0.12); color: #ff8a80; }
+.msg { margin-top: 8px; padding: 8px 10px; border-radius: 9px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; background: rgba(255, 69, 58, 0.12); color: #ff8a80; }
 .saved-banner {
   display: flex;
   align-items: center;
@@ -232,7 +242,10 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
 .secondary { display: flex; gap: 6px; margin-top: 8px; }
 .secondary button {
   flex: 1;
-  height: 34px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 4px;
+  line-height: 1.2;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -276,7 +289,7 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
   align-items: center;
   gap: 10px;
   width: 100%;
-  height: 36px;
+  min-height: 36px;
   padding: 0 10px 0 8px;
   border-radius: 9px;
   text-align: left;
@@ -293,14 +306,14 @@ textarea { resize: none; height: 54px; padding: 8px 10px; font-size: 13px; line-
 .group { padding: 10px 10px 4px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.01em; }
 .toggle { display: flex; align-items: center; gap: 12px; min-height: 46px; padding: 6px 8px; border-radius: 9px; cursor: pointer; }
 .toggle:hover { background: rgba(255, 255, 255, 0.04); }
-.toggle .tx { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.toggle .tx { flex: 1; min-width: 0; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 2px; }
 .toggle .tx small { color: var(--muted); font-size: 11.5px; font-weight: 500; }
 .toggle input { display: none; }
 .toggle i { position: relative; width: 34px; height: 20px; border-radius: 10px; background: #3a3a3a; flex: none; transition: background 0.16s; }
 .toggle i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); transition: transform 0.18s var(--ease); }
 .toggle input:checked + i { background: var(--ok); }
 .toggle input:checked + i::after { transform: translateX(14px); }
-.keys { margin: 6px 8px 0; padding: 10px 12px; border-radius: 10px; background: var(--raised); display: grid; grid-template-columns: 1fr auto; row-gap: 8px; font-size: 12.5px; color: #d0d0d0; }
-.keys kbd { font: 600 11px 'Kept Inter', system-ui, sans-serif; color: var(--muted); }
+.keys { margin: 6px 8px 0; padding: 10px 12px; border-radius: 10px; background: var(--raised); display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; font-size: 12.5px; color: #d0d0d0; }
+.keys kbd { white-space: nowrap; text-align: end; font: 600 11px 'Kept Inter', system-ui, sans-serif; color: var(--muted); }
 .link { display: inline-block; margin: 10px 8px 0; color: var(--accent); font-size: 12.5px; font-weight: 600; }
 .link:hover { text-decoration: underline; }

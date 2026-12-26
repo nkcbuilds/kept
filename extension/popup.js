@@ -87,6 +87,7 @@ function renderTags() {
   for (const [i, t] of tags.entries()) {
     const chip = document.createElement('span');
     chip.className = 'tok';
+    chip.title = t;
     setHTML(chip, `<span>${esc(t)}</span><button type="button" title="Remove">${ICON.close}</button>`);
     chip.querySelector('button').onclick = (e) => {
       e.preventDefault();
@@ -195,6 +196,7 @@ async function connect() {
     const more = existing.length > 1 ? ` (+${existing.length - 1} more)` : '';
     const tagHint = first.tags && first.tags.length ? ` · ${first.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}` : '';
     setHTML(banner, `${ICON.check}<span>Already in Kept · ${esc(where)}${esc(more)}${esc(tagHint)}</span>`);
+    banner.title = banner.textContent;
     banner.hidden = false;
   } else {
     banner.hidden = true;
