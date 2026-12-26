@@ -700,6 +700,135 @@ fn dialog(key: &str, title: &str, width: f32, body: El, footer: El) -> El {
     )
 }
 
+/// A numbered step in Settings › AI.
+fn step(n: usize, title: &str) -> El {
+    row()
+        .gap(9.0)
+        .items_center()
+        .pt(6.0)
+        .child(el().size(20.0, 20.0).radius(10.0).center().fill(th::button_bg()).child(text(n.to_string()).font(th::TINY).color(th::text())))
+        .child(text(title.to_string()).font(th::BODY_M).color(th::text()))
+}
+
+fn effort_name(e: &str) -> String {
+    match e {
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        "minimal" => "Minimal".into(),
+        "none" => "None".into(),
+        e => {
+            let mut c = e.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// The provider's models, to pick one: what it reported, the chosen one marked.
+fn model_list(s: &State, p: crate::ai::Provider) -> El {
+    use crate::ai::Provider;
+    let loading = s.ai.loading.contains(p.id());
+    let models = match s.ai.models.get(p.id()) {
+        Some(Ok(list)) => list.clone(),
+        Some(Err(e)) if !loading => {
+            // Nothing to retry until there's a key or a server: the steps above say what to do.
+            let (why, retry) = if p.uses_key() && crate::ai::saved_key(p).is_none() {
+                ("Add your key above and its models show here.".to_string(), false)
+            } else if p == Provider::Local && s.ai.status.get(p.id()).is_some_and(|(r, _)| !r) {
+                ("Once the server is running, its models show here.".to_string(), false)
+            } else {
+                (format!("Couldn't list the models: {e}"), true)
+            };
+            return row()
+                .key("ai-models")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .padding(12.0)
+                .radius(10.0)
+                .fill(th::field())
+                .child(text(why).font(th::SMALL.lh(18.0)).color(th::muted()).wrap().grow(1.0).shrink())
+                .children(retry.then(|| button("ai-models-retry", "Try again", false, |s: &mut State, _| actions::ai_load_models(s))));
+        }
+        _ => {
+            return row()
+                .key("ai-models")
+                .w_full()
+                .padding(12.0)
+                .radius(10.0)
+                .fill(th::field())
+                .child(text(format!("Asking {} which models it has…", p.name())).font(th::SMALL).color(th::muted()));
+        }
+    };
+    let current = actions::ai_current_model(s, p);
+    let mut rows = models;
+    if !current.is_empty() && !rows.iter().any(|m| m.id == current) {
+        rows.insert(0, crate::ai::ModelInfo { id: current.clone(), name: current.clone(), detail: "Chosen before; not in the list any more".into(), ..Default::default() });
+    }
+    if rows.is_empty() {
+        let none = if p == Provider::Local { "The server has no models yet. In Ollama, ollama pull qwen2.5vl gets one." } else { "No models that can read pictures." };
+        return row().key("ai-models").w_full().padding(12.0).radius(10.0).fill(th::field()).child(text(none).font(th::SMALL).color(th::muted()).wrap());
+    }
+    // A long list (an API key's dozens of models) shows its first few, and the chosen one.
+    const FEW: usize = 6;
+    let total = rows.len();
+    let long = total > FEW + 1;
+    let mut list = col().key("ai-models").w_full().gap(6.0).directional_focus();
+    for (i, m) in rows.into_iter().enumerate() {
+        let on = m.id == current;
+        if long && !s.ai.all_models && i >= FEW && !on {
+            continue;
+        }
+        let id = m.id.clone();
+        let radio = el()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .center()
+            .border(1.5, if on { th::accent() } else { th::line_strong() })
+            .children(on.then(|| el().size(8.0, 8.0).radius(4.0).fill(th::accent())));
+        let tag = (m.default && m.name != "Default").then(|| {
+            el().h(19.0).px(7.0).radius(6.0).center().fill(th::button_bg()).child(text("Default").font(th::TINY).color(th::muted()))
+        });
+        list = list.child(
+            row()
+                .key(format!("ai-m-{}", if m.id.is_empty() { "default" } else { &m.id }))
+                .w_full()
+                .gap(11.0)
+                .px(13.0)
+                .py(9.0)
+                .radius(10.0)
+                .items_center()
+                .fill(th::field())
+                .border(1.0, if on { th::accent() } else { Color::TRANSPARENT })
+                .role("radio")
+                .label(m.name.clone())
+                .checked(on)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_fill(th::hover())
+                .child(radio)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(text(m.name.clone()).font(th::BODY_M).color(th::text()).single_line())
+                        .children((!m.detail.is_empty()).then(|| text(m.detail.clone()).font(th::TINY).color(th::muted()).wrap())),
+                )
+                .children(tag)
+                .on_press(move |s: &mut State| actions::ai_set_model(s, p, id.clone())),
+        );
+    }
+    if long {
+        let label = if s.ai.all_models { "Show fewer".to_string() } else { format!("Show all {total} models") };
+        list = list.child(row().child(button("ai-models-all", &label, false, |s: &mut State, _| s.ai.all_models = !s.ai.all_models)));
+    }
+    list
+}
+
 fn labeled(label: &str, e: El) -> El {
     col().w_full().gap(7.0).child(text(label.to_string()).font(th::SMALL_M).color(th::muted())).child(e)
 }
@@ -1274,6 +1403,7 @@ fn ai_tab(s: &State) -> El {
             .role("radio")
             .label(p.name())
             .checked(on)
+            .focusable(true)
             .cursor(Cursor::Pointer)
             .hover_fill(th::hover())
             .child(radio)
@@ -1298,75 +1428,44 @@ fn ai_tab(s: &State) -> El {
             )
             .on_press(move |s: &mut State| actions::ai_pick(s, p))
     };
-    let mut list = col().key("ai-providers").w_full().gap(8.0);
+    let mut list = col().key("ai-providers").w_full().gap(8.0).directional_focus();
     for pair in PROVIDERS.chunks(2) {
         list = list.child(row().w_full().gap(8.0).children(pair.iter().map(|&p| card(p))));
     }
     let mut c = col()
         .w_full()
         .gap(14.0)
-        .child(text("Kept can look at what you save and give it a name, a description and tags, so search finds it later. Choose who does the looking. Nothing is sent anywhere until you pick one.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+        .child(text("Kept can look at what you save and give it a name, a description and tags, so search finds it later. Nothing is sent anywhere until you pick who does the looking.").font(th::BODY_M.lh(20.0)).color(th::text()).wrap())
+        .child(step(1, "Choose who looks"))
         .child(list);
     let Some(p) = chosen else {
         return c;
     };
-    // The chosen provider: its model, key or server, and a trial run.
-    let placeholder = match p {
-        Provider::ClaudeCode => "The model Claude Code is set to".to_string(),
-        Provider::Codex => "The model Codex is set to".to_string(),
-        Provider::Local => "The first model the server has".to_string(),
-        _ => p.default_model().to_string(),
-    };
-    let model_hint = match p {
-        Provider::ClaudeCode => "opus, sonnet, haiku, or a full model name. Uses your Claude plan.",
-        Provider::Codex => "Leave it empty for the model Codex is set to, or name one. Uses your ChatGPT plan.",
-        Provider::Anthropic => "Any Claude model your key can use. Choose lists them.",
-        Provider::OpenAi | Provider::Gemini => "A model that can read pictures. Choose lists what your key can use.",
-        Provider::Local => "A vision model, such as qwen2.5vl, gemma3 or llava. Choose lists what the server has.",
-    };
+    c = c.child(text(p.blurb()).font(th::SMALL.lh(18.0)).color(th::muted()).wrap());
+    let mut n = 2;
     let ready = s.ai.status.get(p.id()).map(|(r, w)| (*r, w.as_str()));
-    let hint = match (p, ready) {
-        (Provider::ClaudeCode, Some((false, "Not installed"))) => Some("Install Claude Code from claude.com/claude-code, then come back here."),
-        (Provider::ClaudeCode, Some((false, _))) => Some("Open a terminal, run claude and sign in, then come back here."),
-        (Provider::Codex, Some((false, "Not installed"))) => Some("Install the Codex CLI from developers.openai.com/codex, then come back here."),
-        (Provider::Codex, Some((false, _))) => Some("Open a terminal, run codex login and sign in, then come back here."),
-        (Provider::Local, Some((false, _))) => Some("Start Ollama or LM Studio's server, then come back here."),
+    let check_again = |h: &str| {
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(text(h.to_string()).font(th::SMALL.lh(18.0)).color(th::text()).wrap().grow(1.0).shrink())
+            .child(button("ai-recheck", if s.ai.checking { "Checking…" } else { "Check again" }, false, |s: &mut State, _| actions::ai_check(s)))
+    };
+    // Getting the provider ready, when it needs anything.
+    let setup = match (p, ready) {
+        (Provider::ClaudeCode, Some((false, "Not installed"))) => Some(("Install Claude Code", "Get it from claude.com/claude-code, then come back here.")),
+        (Provider::ClaudeCode, Some((false, _))) => Some(("Sign in to Claude Code", "Open a terminal, run claude and sign in, then come back here.")),
+        (Provider::Codex, Some((false, "Not installed"))) => Some(("Install Codex", "Get the Codex CLI from developers.openai.com/codex, then come back here.")),
+        (Provider::Codex, Some((false, _))) => Some(("Sign in to Codex", "Open a terminal, run codex login and sign in, then come back here.")),
         _ => None,
     };
-    c = c
-        .child(section_label(&format!("{} settings", p.name())))
-        .child(text(p.blurb()).font(th::SMALL.lh(18.0)).color(th::muted()).wrap())
-        .children(hint.map(|h| {
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(text(h).font(th::SMALL.lh(18.0)).color(th::text()).wrap().grow(1.0).shrink())
-                .child(button("ai-recheck", if s.ai.checking { "Checking…" } else { "Check again" }, false, |s: &mut State, _| actions::ai_check(s)))
-        }))
-        .child(labeled(
-        "Model",
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(field("ai-model", &s.ai.model, &placeholder, |s: &mut State| &mut s.ai.model).grow(1.0).shrink().on_focus_change(|s: &mut State, f, _| {
-                        if !f {
-                            actions::ai_commit(s)
-                        }
-                    }))
-                    .children((p != Provider::Codex).then(|| {
-                        button("ai-model-choose", if s.ai.listing { "Listing…" } else { "Choose…" }, false, |s: &mut State, _| actions::ai_models_menu(s))
-                    })),
-            )
-            .child(text(model_hint).font(th::SMALL.lh(17.0)).color(th::faint()).wrap()),
-    ));
+    if let Some((title, h)) = setup {
+        c = c.child(step(n, title)).child(check_again(h));
+        n += 1;
+    }
     if p.uses_key() {
-        let saved = crate::ai::saved_key(p);
-        let key_box = match saved {
+        let key_box = match crate::ai::saved_key(p) {
             Some(k) => row()
                 .w_full()
                 .gap(10.0)
@@ -1403,26 +1502,68 @@ fn ai_tab(s: &State) -> El {
                     )
             }
         };
-        c = c.child(labeled("API key", key_box));
+        c = c.child(step(n, &format!("Add your {} key", p.name()))).child(key_box);
+        n += 1;
     }
     if p == Provider::Local {
-        c = c.child(labeled(
-            "Server",
+        c = c.child(step(n, "Start the server")).child(
             col()
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .child(field("ai-url", &s.ai.url, crate::ai::DEFAULT_LOCAL_URL, |s: &mut State| &mut s.ai.url).on_focus_change(|s: &mut State, f, _| {
                     if !f {
                         actions::ai_commit(s);
                         actions::ai_check(s);
                     }
                 }))
-                .child(text("Ollama answers at http://localhost:11434/v1 once it's running (ollama pull qwen2.5vl gets a model). In LM Studio, start the server and use http://localhost:1234/v1.").font(th::SMALL.lh(17.0)).color(th::faint()).wrap()),
-        ));
+                .child(text("Ollama answers at http://localhost:11434/v1 once it's running (ollama pull qwen2.5vl gets a model). In LM Studio, start the server and use http://localhost:1234/v1.").font(th::SMALL.lh(17.0)).color(th::faint()).wrap())
+                .children((ready.is_some_and(|(r, _)| !r)).then(|| check_again("Nothing is answering there yet. Start Ollama or LM Studio's server, then check again."))),
+        );
+        n += 1;
+    }
+    let model_hint = match p {
+        Provider::ClaudeCode => "What your Claude plan can use. Haiku is quick and plenty for naming and tagging.",
+        Provider::Codex => "What your ChatGPT plan can use in Codex.",
+        Provider::Anthropic => "The Claude models your key can use. Haiku is quick and costs least; Opus writes the most careful descriptions.",
+        Provider::OpenAi | Provider::Gemini => "The models your key can use. Pick one that can read pictures.",
+        Provider::Local => "The models on the server. Pick one that can read pictures, such as qwen2.5vl, gemma3 or llava.",
+    };
+    c = c.child(step(n, "Choose a model")).child(model_list(s, p)).child(text(model_hint).font(th::SMALL.lh(17.0)).color(th::faint()).wrap());
+    n += 1;
+    let efforts = actions::ai_efforts(s, p);
+    if !efforts.is_empty() {
+        let current = s.settings.ai.effort(p);
+        let mut seg = row().key("ai-efforts").directional_focus().gap(3.0).padding(3.0).radius(10.0).fill(th::field());
+        for e in efforts {
+            let on = e == current;
+            let name = effort_name(&e);
+            seg = seg.child(
+                el().key(format!("ai-e-{e}"))
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(7.0)
+                    .center()
+                    .role("radio")
+                    .label(name.clone())
+                    .checked(on)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .fill(if on { th::white() } else { Color::TRANSPARENT })
+                    .hover_fill(if on { th::white() } else { th::hover() })
+                    .child(text(name).font(th::SMALL_M).color(if on { th::black() } else { th::text() }))
+                    .on_press(move |s: &mut State| actions::ai_set_effort(s, p, e.clone())),
+            );
+        }
+        let cost = if p.uses_key() { "costs more" } else { "uses more of your plan" };
+        c = c
+            .child(step(n, "Choose how hard it thinks"))
+            .child(seg)
+            .child(text(format!("Low is plenty for naming and tagging, and the quickest. Higher takes longer and {cost}.")).font(th::SMALL.lh(17.0)).color(th::faint()).wrap());
+        n += 1;
     }
     let target = if s.selection.is_empty() { "your newest picture" } else { "the selected item" };
     let running = matches!(s.ai.trial, Trial::Running(_));
-    c = c.child(
+    c = c.child(step(n, "Try it")).child(
         row()
             .gap(10.0)
             .items_center()
@@ -1457,7 +1598,8 @@ fn ai_tab(s: &State) -> El {
         c = c.child(col().key("ai-trial").w_full().padding(12.0).radius(10.0).fill(th::field()).child(t));
     }
     let untagged = actions::ai_untagged(s).len();
-    c.child(section_label("What it does"))
+    c.child(el().w_full().h(1.0).fill(th::line()))
+        .child(section_label("What it does"))
         .child(switch_row(
             "ai-auto",
             "Describe and tag new items automatically",

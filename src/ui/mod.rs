@@ -310,15 +310,18 @@ pub struct State {
 /// Settings › AI: its fields, what each provider says about itself, and a trial run.
 #[derive(Default)]
 pub struct AiUi {
-    /// The chosen provider's model; saved when it loses focus or is used.
-    pub model: TextEdit,
     pub url: TextEdit,
     /// A key being typed, before it goes to Credential Manager.
     pub key: TextEdit,
     /// Each provider's id with whether it's ready and a few words on it.
     pub status: HashMap<String, (bool, String)>,
     pub checking: bool,
-    pub listing: bool,
+    /// Each provider's models, as it last listed them, or why it couldn't.
+    pub models: HashMap<String, Result<Vec<crate::ai::ModelInfo>, String>>,
+    /// Providers whose list is being fetched.
+    pub loading: std::collections::HashSet<String>,
+    /// A long model list shown in full rather than its first few.
+    pub all_models: bool,
     pub trial: Trial,
 }
 

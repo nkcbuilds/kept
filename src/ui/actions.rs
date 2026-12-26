@@ -1424,28 +1424,17 @@ pub fn ai_shown(s: &State) -> Provider {
     Provider::from_id(&s.settings.ai.provider).unwrap_or(Provider::ClaudeCode)
 }
 
-/// Fill the AI fields from the settings, for the provider shown.
+/// Fill the server field from the settings.
 pub fn ai_load_fields(s: &mut State) {
-    let p = ai_shown(s);
-    s.ai.model = TextEdit::new(s.settings.ai.model(p));
     s.ai.url = TextEdit::new(s.settings.ai.local_url.clone());
     s.ai.key = TextEdit::default();
 }
 
-/// Keep what's in the model and server fields.
+/// Keep what's in the server field.
 pub fn ai_commit(s: &mut State) {
-    let p = ai_shown(s);
-    let model = s.ai.model.text.trim().to_string();
     let url = s.ai.url.text.trim().to_string();
-    let a = &mut s.settings.ai;
-    let changed = a.model(p) != model || a.local_url != url;
-    if model.is_empty() {
-        a.models.remove(p.id());
-    } else {
-        a.models.insert(p.id().to_string(), model);
-    }
-    a.local_url = url;
-    if changed {
+    if s.settings.ai.local_url != url {
+        s.settings.ai.local_url = url;
         s.save_settings();
     }
 }
@@ -1456,12 +1445,80 @@ pub fn ai_pick(s: &mut State, p: Provider) {
         s.settings.ai.provider = p.id().to_string();
         s.save_settings();
         s.ai.trial = super::Trial::None;
+        s.ai.all_models = false;
         ai_load_fields(s);
     }
+    ai_load_models(s);
+}
+
+/// Ask the chosen provider for its models, off the UI thread; the list it had stays on show
+/// until the new one arrives.
+pub fn ai_load_models(s: &mut State) {
+    let Some(p) = Provider::from_id(&s.settings.ai.provider) else { return };
+    let Some(h) = s.handle.clone() else { return };
+    if !s.ai.loading.insert(p.id().to_string()) {
+        return;
+    }
+    let local = s.settings.ai.local_url.clone();
+    std::thread::spawn(move || {
+        let r = crate::ai::list_models(p, &local);
+        h.update(move |s: &mut State, _| {
+            s.ai.loading.remove(p.id());
+            s.ai.models.insert(p.id().to_string(), r);
+        });
+    });
+}
+
+/// The models Settings lists for a provider, once it has answered.
+pub fn ai_models(s: &State, p: Provider) -> Option<&Vec<crate::ai::ModelInfo>> {
+    s.ai.models.get(p.id()).and_then(|r| r.as_ref().ok())
+}
+
+/// The model Settings shows as chosen: the saved one, else the one the provider uses by itself.
+pub fn ai_current_model(s: &State, p: Provider) -> String {
+    let m = s.settings.ai.model(p);
+    if !m.is_empty() {
+        return m;
+    }
+    match ai_models(s, p) {
+        Some(list) => list.iter().find(|m| m.default).or(list.first()).map(|m| m.id.clone()).unwrap_or_default(),
+        None => p.default_model().to_string(),
+    }
+}
+
+/// The effort levels the chosen model takes.
+pub fn ai_efforts(s: &State, p: Provider) -> Vec<String> {
+    let id = ai_current_model(s, p);
+    ai_models(s, p).and_then(|l| l.iter().find(|m| m.id == id)).map(|m| m.efforts.clone()).unwrap_or_default()
+}
+
+pub fn ai_set_model(s: &mut State, p: Provider, id: String) {
+    let a = &mut s.settings.ai;
+    if id.is_empty() {
+        a.models.remove(p.id());
+    } else {
+        a.models.insert(p.id().to_string(), id);
+    }
+    // Keep the effort if the new model takes it; else low, else what it takes.
+    let efforts = ai_efforts(s, p);
+    let a = &mut s.settings.ai;
+    if !efforts.contains(&a.effort(p)) {
+        let e = if efforts.iter().any(|e| e == "low") { "low".to_string() } else { efforts.first().cloned().unwrap_or_default() };
+        a.efforts.insert(p.id().to_string(), e);
+    }
+    s.ai.trial = super::Trial::None;
+    s.save_settings();
+}
+
+pub fn ai_set_effort(s: &mut State, p: Provider, effort: String) {
+    s.settings.ai.efforts.insert(p.id().to_string(), effort);
+    s.ai.trial = super::Trial::None;
+    s.save_settings();
 }
 
 /// Ask every provider whether it's ready, off the UI thread.
 pub fn ai_check(s: &mut State) {
+    ai_load_models(s);
     if s.ai.checking {
         return;
     }
@@ -1510,40 +1567,6 @@ pub fn ai_remove_key(s: &mut State, tx: &mut Tx) {
     crate::secret::remove(&crate::ai::key_name(p));
     s.toast(format!("Removed your {} key", p.name()), tx);
     ai_check(s);
-}
-
-const DEFAULT_MODEL: &str = "default";
-
-/// The models the shown provider offers, in a menu under the Choose button.
-pub fn ai_models_menu(s: &mut State) {
-    ai_commit(s);
-    let Some(h) = s.handle.clone() else { return };
-    let p = ai_shown(s);
-    let local = s.settings.ai.local_url.clone();
-    s.ai.listing = true;
-    std::thread::spawn(move || {
-        let r = crate::ai::list_models(p, &local);
-        h.update(move |s: &mut State, tx| {
-            s.ai.listing = false;
-            let models = match r {
-                Ok(m) if !m.is_empty() => m,
-                Ok(_) => return s.toast(format!("{} doesn't list its models; type one in", p.name()), tx),
-                Err(e) => return s.toast(format!("Couldn't list models: {e}"), tx),
-            };
-            let current = s.ai.model.text.trim().to_string();
-            // Menu ids can't be empty: "default" stands for no model of your own.
-            let mut menu = PopupMenu::new().item(PopupItem::new(DEFAULT_MODEL, format!("Default{}", if p.default_model().is_empty() { String::new() } else { format!(" ({})", p.default_model()) })).checked(current.is_empty()));
-            for m in models.iter().filter(|m| m.as_str() != DEFAULT_MODEL).take(60) {
-                menu = menu.item(PopupItem::new(m.clone(), m.clone()).checked(*m == current));
-            }
-            tx.popup_menu(menu, PopupAnchor::from("ai-model-choose"), move |s: &mut State, pick, _| {
-                if let Some(m) = pick {
-                    s.ai.model = TextEdit::new(if m == DEFAULT_MODEL { "" } else { m });
-                    ai_commit(s);
-                }
-            });
-        });
-    });
 }
 
 /// Try the shown provider on the selected item (or the newest picture) without changing it.

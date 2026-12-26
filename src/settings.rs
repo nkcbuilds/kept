@@ -40,6 +40,9 @@ pub struct AiSettings {
     pub provider: String,
     /// The model chosen for each provider; a missing or empty one means the provider's default.
     pub models: std::collections::BTreeMap<String, String>,
+    /// How hard each provider's model thinks; missing means low (labelling is a light task),
+    /// empty means the provider's own choice.
+    pub efforts: std::collections::BTreeMap<String, String>,
     /// Where a local model server answers (OpenAI-compatible), e.g. Ollama's.
     pub local_url: String,
     /// Describe and tag what's saved from now on, without being asked.
@@ -52,13 +55,22 @@ pub struct AiSettings {
 
 impl Default for AiSettings {
     fn default() -> Self {
-        AiSettings { provider: String::new(), models: Default::default(), local_url: String::new(), auto: false, auto_since: 0, rename: true }
+        AiSettings { provider: String::new(), models: Default::default(), efforts: Default::default(), local_url: String::new(), auto: false, auto_since: 0, rename: true }
     }
 }
 
 impl AiSettings {
     pub fn model(&self, p: crate::ai::Provider) -> String {
         self.models.get(p.id()).cloned().unwrap_or_default()
+    }
+
+    pub fn effort(&self, p: crate::ai::Provider) -> String {
+        use crate::ai::Provider;
+        match self.efforts.get(p.id()) {
+            Some(e) => e.clone(),
+            None if matches!(p, Provider::ClaudeCode | Provider::Codex | Provider::Anthropic) => "low".into(),
+            None => String::new(),
+        }
     }
 }
 

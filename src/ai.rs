@@ -157,6 +157,8 @@ impl std::fmt::Display for Error {
 pub struct Config {
     pub provider: Provider,
     pub model: String,
+    /// How hard the model thinks (low, medium, high…); empty to leave it to the provider.
+    pub effort: String,
     pub local_url: String,
     pub rename: bool,
 }
@@ -164,7 +166,7 @@ pub struct Config {
 impl Config {
     pub fn from_settings(s: &AiSettings) -> Option<Config> {
         let provider = Provider::from_id(&s.provider)?;
-        Some(Config { provider, model: s.model(provider), local_url: s.local_url.clone(), rename: s.rename })
+        Some(Config { provider, model: s.model(provider), effort: s.effort(provider), local_url: s.local_url.clone(), rename: s.rename })
     }
 
     /// "Claude Code · sonnet", for the inspector's note of who wrote the labels.
@@ -198,11 +200,16 @@ fn current() -> AiSettings {
 
 /// Label one item with the configured provider.
 pub fn suggest(cfg: &Config, input: &Input) -> Result<Suggestion, Error> {
-    let model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    let mut model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    if model.is_empty() && cfg.provider == Provider::Codex {
+        // Not the model in Codex's own config: that one may be one a ChatGPT plan can't use.
+        model = default_model_of(Provider::Codex).unwrap_or_default();
+    }
+    let effort = cfg.effort.trim();
     let s = match cfg.provider {
-        Provider::ClaudeCode => claude_code(&model, input),
-        Provider::Codex => codex(&model, input),
-        Provider::Anthropic => anthropic_api(&model, input),
+        Provider::ClaudeCode => claude_code(&model, effort, input),
+        Provider::Codex => codex(&model, effort, input),
+        Provider::Anthropic => anthropic_api(&model, effort, input),
         Provider::OpenAi | Provider::Gemini | Provider::Local => openai_compatible(cfg.provider, &cfg.local_url, &model, input),
     }?;
     Ok(tidy(s))
@@ -294,7 +301,7 @@ pub fn find_cli(p: Provider) -> Option<PathBuf> {
         .or_else(|| Some(appdata.join("npm").join(format!("{name}.cmd"))).filter(|p| p.is_file()))
 }
 
-fn claude_code(model: &str, input: &Input) -> Result<Suggestion, Error> {
+fn claude_code(model: &str, effort: &str, input: &Input) -> Result<Suggestion, Error> {
     let exe = find_cli(Provider::ClaudeCode).ok_or_else(|| Error::Setup("Claude Code isn't installed. Get it at claude.com/claude-code.".into()))?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut content: Vec<serde_json::Value> = input
@@ -331,6 +338,9 @@ fn claude_code(model: &str, input: &Input) -> Result<Suggestion, Error> {
     if !model.is_empty() {
         c.args(["--model", model]);
     }
+    if !effort.is_empty() {
+        c.args(["--effort", effort]);
+    }
     let (_, out, err) = run(c, format!("{line}\n").as_bytes(), Duration::from_secs(180)).map_err(|e| Error::Item(format!("Claude Code: {e}")))?;
     let result = out.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["type"] == "result");
     let Some(r) = result else {
@@ -359,7 +369,7 @@ fn first_line(s: &str) -> Option<String> {
     s.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(300).collect())
 }
 
-fn codex(model: &str, input: &Input) -> Result<Suggestion, Error> {
+fn codex(model: &str, effort: &str, input: &Input) -> Result<Suggestion, Error> {
     let exe = find_cli(Provider::Codex).ok_or_else(|| Error::Setup("Codex isn't installed. Get it at developers.openai.com/codex.".into()))?;
     // Codex takes pictures and the schema as files; each call gets its own folder.
     let dir = scratch_dir().join(format!("codex-{}-{}", std::process::id(), now_ms()));
@@ -379,6 +389,13 @@ fn codex(model: &str, input: &Input) -> Result<Suggestion, Error> {
     c.args(["--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--ignore-rules", "--no-read-memories", "--no-subagents", "--web-search", "disabled", "--color", "never"]);
     if !model.is_empty() {
         c.args(["-m", model]);
+    }
+    if !effort.is_empty() {
+        if codex_takes_effort(&exe) {
+            c.args(["--effort", effort]);
+        } else {
+            c.arg("-c").arg(format!("model_reasoning_effort={effort}"));
+        }
     }
     let prompt = format!("{INSTRUCTIONS}\n\nAnswer from the attached pictures and these facts alone; don't run any commands.\n\n{}", input.context);
     let (ok, out, err) = run(c, prompt.as_bytes(), Duration::from_secs(240)).map_err(|e| Error::Item(format!("Codex: {e}")))?;
@@ -420,20 +437,30 @@ fn anthropic_client(key: &str) -> Result<anthropic::Client, Error> {
     anthropic::Client::builder().api_key(key).timeout(Duration::from_secs(120)).build().map_err(|e| Error::Setup(format!("Anthropic: {e}")))
 }
 
-fn anthropic_api(model: &str, input: &Input) -> Result<Suggestion, Error> {
+fn anthropic_api(model: &str, effort: &str, input: &Input) -> Result<Suggestion, Error> {
     use anthropic::types::beta::messages::{
         BetaBase64ImageSourceMediaType, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam, BetaImageBlockParam, BetaMessageParam, BetaOutputConfig, BetaStopReason, MessageCreateParams,
     };
     let key = saved_key(Provider::Anthropic).ok_or_else(|| Error::Setup("Add your Anthropic API key in Settings › AI.".into()))?;
     let mut content: Vec<BetaContentBlockParam> = input.images.iter().map(|img| BetaImageBlockParam::from_bytes(img, BetaBase64ImageSourceMediaType::Jpeg).into()).collect();
     content.push(BetaContentBlockParam::text(input.context.clone()));
-    let params = MessageCreateParams::new(model.to_string(), [BetaMessageParam::user(content)], 4096)
+    let mut params = MessageCreateParams::new(model.to_string(), [BetaMessageParam::user(content)], 4096)
         .system(INSTRUCTIONS)
-        // Labelling is a light task: low effort keeps it quick.
-        .output_config(BetaOutputConfig::new().effort(BetaEffortLevel::Low))
         // If a safety classifier declines, the API retries on a fallback model by itself.
         .add_beta("server-side-fallback-2026-07-01")
         .fallbacks(BetaFallbacksParam::Default);
+    // Labelling is a light task: low effort (the default) keeps it quick.
+    let level = match effort {
+        "low" => Some(BetaEffortLevel::Low),
+        "medium" => Some(BetaEffortLevel::Medium),
+        "high" => Some(BetaEffortLevel::High),
+        "xhigh" => Some(BetaEffortLevel::XHigh),
+        "max" => Some(BetaEffortLevel::Max),
+        _ => None,
+    };
+    if let Some(l) = level {
+        params = params.output_config(BetaOutputConfig::new().effort(l));
+    }
     let rt = runtime()?;
     rt.block_on(async {
         let client = anthropic_client(&key)?;
@@ -523,22 +550,226 @@ fn openai_compatible(p: Provider, local: &str, model: &str, input: &Input) -> Re
     parse_json(text).ok_or_else(|| Error::Item(format!("{} answered oddly", p.name())))
 }
 
-/// The models a provider offers, for the picker in Settings.
-pub fn list_models(p: Provider, local: &str) -> Result<Vec<String>, String> {
-    match p {
-        Provider::ClaudeCode => Ok(vec!["opus".into(), "sonnet".into(), "haiku".into()]),
-        Provider::Codex => Ok(Vec::new()),
-        Provider::Anthropic => {
-            let key = saved_key(p).ok_or("Add your API key first")?;
-            let rt = runtime().map_err(|e| e.to_string())?;
-            rt.block_on(async {
-                let client = anthropic_client(&key).map_err(|e| e.to_string())?;
-                let page = client.models().list(anthropic::types::models::ModelListParams::new().limit(1000)).await.map_err(|e| e.to_string())?;
-                Ok(page.data.into_iter().map(|m| m.id).collect())
-            })
+/// A model a provider offers, as Settings lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelInfo {
+    /// What Kept passes on; empty means whatever the provider picks by itself.
+    pub id: String,
+    pub name: String,
+    /// A line on what it's for ("Haiku 5.5 · Fastest for quick answers").
+    pub detail: String,
+    /// The effort levels it takes, lowest first; empty when there's no choice.
+    pub efforts: Vec<String>,
+    /// The one the provider uses when none is named.
+    pub default: bool,
+}
+
+/// The lists fetched so far, so a run can find the provider's default without asking again.
+static MODELS: Mutex<Vec<(Provider, Vec<ModelInfo>)>> = Mutex::new(Vec::new());
+
+/// The models a provider offers, for the picker in Settings: from the provider itself (the
+/// CLIs report what the signed-in plan can use; the APIs and local servers list theirs).
+pub fn list_models(p: Provider, local: &str) -> Result<Vec<ModelInfo>, String> {
+    let list = match p {
+        Provider::ClaudeCode => claude_code_models(),
+        Provider::Codex => codex_models(),
+        Provider::Anthropic => anthropic_models(),
+        _ => list_openai_models(p, local).map(|ids| ids.into_iter().map(|id| ModelInfo { name: id.clone(), id, ..Default::default() }).collect()),
+    }?;
+    let mut m = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|(q, _)| *q != p);
+    m.push((p, list.clone()));
+    Ok(list)
+}
+
+/// The model a provider uses when none is named, from its list (fetched if need be).
+fn default_model_of(p: Provider) -> Option<String> {
+    let known = MODELS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(q, _)| *q == p).map(|(_, l)| l.clone());
+    let list = match known {
+        Some(l) => l,
+        None => list_models(p, "").ok()?,
+    };
+    list.iter().find(|m| m.default).or(list.first()).map(|m| m.id.clone())
+}
+
+/// Start a CLI that talks in JSON lines, send it `lines`, and return the first message `want`
+/// picks out, then stop it.
+fn converse(mut c: Command, lines: &[serde_json::Value], want: impl Fn(&serde_json::Value) -> bool, limit: Duration) -> Result<serde_json::Value, String> {
+    hide(&mut c);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take();
+    if let Some(w) = stdin.as_mut() {
+        for l in lines {
+            let _ = writeln!(w, "{l}");
         }
-        _ => list_openai_models(p, local),
+        let _ = w.flush();
     }
+    let out = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Some(out) = out else { return };
+        for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + limit;
+    let found = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(v) if want(&v) => break Ok(v),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => break Err(format!("no answer in {} s", limit.as_secs())),
+            Err(RecvTimeoutError::Disconnected) => break Err("it stopped without answering".into()),
+        }
+    };
+    // Closing its input ends it (even behind an npm .cmd launcher); kill makes sure.
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    found
+}
+
+/// "Opus 5.6 · For complex work · $4/$20 per Mtok" without the price: plans don't pay per token.
+fn without_price(s: &str) -> String {
+    s.split(['\u{b7}', '\u{2014}']).map(str::trim).filter(|p| !p.is_empty() && !p.contains('$')).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+fn strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// Claude Code's own list (what the Agent SDK shows), from its start-up handshake.
+fn claude_code_models() -> Result<Vec<ModelInfo>, String> {
+    let exe = find_cli(Provider::ClaudeCode).ok_or("Claude Code isn't installed")?;
+    let mut c = Command::new(&exe);
+    c.current_dir(scratch_dir()).args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence"]);
+    let hello = serde_json::json!({"type": "control_request", "request_id": "kept-models", "request": {"subtype": "initialize"}});
+    let v = converse(c, &[hello], |v| v["type"] == "control_response", Duration::from_secs(30)).map_err(|e| format!("Claude Code: {e}"))?;
+    let models = v["response"]["response"]["models"].as_array().cloned().unwrap_or_default();
+    let list: Vec<ModelInfo> = models
+        .iter()
+        .filter_map(|m| {
+            let value = m["value"].as_str()?;
+            let default = value == "default";
+            Some(ModelInfo {
+                id: if default { String::new() } else { value.to_string() },
+                name: if default { "Default".into() } else { m["displayName"].as_str().unwrap_or(value).to_string() },
+                detail: without_price(m["description"].as_str().unwrap_or_default()),
+                efforts: if m["supportsEffort"] == true { strings(&m["supportedEffortLevels"]) } else { Vec::new() },
+                default,
+            })
+        })
+        .collect();
+    if list.is_empty() {
+        return Err("Claude Code didn't list its models".into());
+    }
+    Ok(list)
+}
+
+/// Codex's own list: what the signed-in ChatGPT plan can use, from its app server, else from
+/// the list Codex keeps on disk.
+fn codex_models() -> Result<Vec<ModelInfo>, String> {
+    let exe = find_cli(Provider::Codex).ok_or("Codex isn't installed")?;
+    let mut c = Command::new(&exe);
+    c.current_dir(scratch_dir()).arg("app-server");
+    let lines = [
+        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "kept", "title": "Kept", "version": env!("CARGO_PKG_VERSION")}}}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 2, "method": "model/list", "params": {"limit": 100}}),
+    ];
+    let from_server = converse(c, &lines, |v| v["id"] == 2, Duration::from_secs(30)).and_then(|v| {
+        let data = v["result"]["data"].as_array().cloned().ok_or_else(|| v["error"]["message"].as_str().unwrap_or("no list").to_string())?;
+        Ok(data
+            .iter()
+            .filter(|m| m["hidden"] != true && m["inputModalities"].as_array().is_none_or(|a| a.iter().any(|x| x == "image")))
+            .filter_map(|m| {
+                let id = m["model"].as_str().or(m["id"].as_str())?.to_string();
+                Some(ModelInfo {
+                    name: m["displayName"].as_str().unwrap_or(&id).to_string(),
+                    detail: m["description"].as_str().unwrap_or_default().to_string(),
+                    efforts: m["supportedReasoningEfforts"].as_array().map(|a| a.iter().filter_map(|e| e["reasoningEffort"].as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                    default: m["isDefault"] == true,
+                    id,
+                })
+            })
+            .collect::<Vec<_>>())
+    });
+    match from_server {
+        Ok(l) if !l.is_empty() => Ok(l),
+        other => codex_cached_models().ok_or_else(|| match other {
+            Err(e) => format!("Codex: {e}"),
+            Ok(_) => "Codex didn't list any models".into(),
+        }),
+    }
+}
+
+fn codex_cached_models() -> Option<Vec<ModelInfo>> {
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".codex")))?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("models_cache.json")).ok()?).ok()?;
+    let mut models: Vec<&serde_json::Value> = v["models"].as_array()?.iter().filter(|m| m["visibility"] == "list").collect();
+    models.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));
+    let list: Vec<ModelInfo> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let id = m["slug"].as_str()?.to_string();
+            Some(ModelInfo {
+                name: m["display_name"].as_str().unwrap_or(&id).to_string(),
+                detail: m["description"].as_str().unwrap_or_default().to_string(),
+                efforts: m["supported_reasoning_levels"].as_array().map(|a| a.iter().filter_map(|e| e["effort"].as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                default: i == 0,
+                id,
+            })
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// Whether this Codex takes --effort (newer ones; older ones read it from -c).
+fn codex_takes_effort(exe: &Path) -> bool {
+    static TAKES: OnceLock<bool> = OnceLock::new();
+    *TAKES.get_or_init(|| {
+        let mut c = Command::new(exe);
+        c.args(["exec", "--help"]).current_dir(scratch_dir());
+        run(c, b"", Duration::from_secs(20)).is_ok_and(|(_, out, _)| out.contains("--effort"))
+    })
+}
+
+/// The Claude models the key can use that read pictures, newest first, with their effort levels.
+fn anthropic_models() -> Result<Vec<ModelInfo>, String> {
+    use anthropic::types::models::{ModelInfoLifecycle, ModelListParams};
+    let key = saved_key(Provider::Anthropic).ok_or("Add your API key first")?;
+    let rt = runtime().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let client = anthropic_client(&key).map_err(|e| e.to_string())?;
+        let page = client.models().list(ModelListParams::new().limit(1000)).await.map_err(|e| anthropic_error(e).to_string())?;
+        Ok(page
+            .data
+            .into_iter()
+            .filter(|m| !matches!(m.lifecycle, ModelInfoLifecycle::Retired))
+            .filter(|m| m.capabilities.as_ref().is_none_or(|c| c.image_input.supported))
+            .map(|m| {
+                let efforts = m
+                    .capabilities
+                    .as_ref()
+                    .filter(|c| c.effort.supported)
+                    .map(|c| {
+                        let e = &c.effort;
+                        [("low", e.low.supported), ("medium", e.medium.supported), ("high", e.high.supported), ("xhigh", e.xhigh.as_ref().is_some_and(|x| x.supported)), ("max", e.max.supported)]
+                            .into_iter()
+                            .filter(|(_, ok)| *ok)
+                            .map(|(n, _)| n.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ModelInfo { default: m.id == Provider::Anthropic.default_model(), detail: m.id.clone(), name: m.display_name, id: m.id, efforts }
+            })
+            .collect())
+    })
 }
 
 fn list_openai_models(p: Provider, local: &str) -> Result<Vec<String>, String> {
