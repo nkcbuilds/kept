@@ -9,6 +9,7 @@ mod overlay;
 mod sidebar;
 pub mod theme;
 mod toolbar;
+pub mod viewer3d;
 mod widgets;
 
 use std::cell::RefCell;
@@ -145,11 +146,28 @@ pub struct QuickLook {
     pub geom: std::cell::Cell<[f32; 5]>,
     /// The original file has been asked for (zoomed past the preview once): keep it.
     pub sharp: std::cell::Cell<bool>,
+    /// A 3D model's mesh and camera.
+    pub model: RefCell<Model3d>,
+}
+
+/// A 3D model open in Quick Look.
+#[derive(Default)]
+pub struct Model3d {
+    /// Read on a worker; `None` until it lands.
+    pub mesh: Option<Arc<crate::model3d::Mesh>>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub cam: crate::model3d::Camera,
+    /// Where the camera starts, and returns to with R or a double-click.
+    pub home: crate::model3d::Camera,
+    /// `cam` when the current drag began.
+    pub from: crate::model3d::Camera,
+    pub wire: bool,
 }
 
 impl QuickLook {
     pub fn new(id: String, player: Option<Player>) -> QuickLook {
-        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]), sharp: std::cell::Cell::new(false) }
+        QuickLook { id, player, comments: false, draft: None, note: TextEdit::default(), zoom: 1.0, pan: [0.0; 2], pan_from: [0.0; 2], geom: std::cell::Cell::new([0.0; 5]), sharp: std::cell::Cell::new(false), model: RefCell::default() }
     }
 
     /// The most a picture zooms: 8× its actual pixels, and never less than 4× the fitted size.
@@ -1184,6 +1202,8 @@ pub fn run() {
         ..AppSpec::new("Kept", (1380.0, 860.0), init_state, view)
     };
     let mut app = App::new(spec)
+        // Draws Quick Look's 3D models; every other frame is Rune's own.
+        .compositor(viewer3d::Viewer::new())
         .titlebar(Titlebar::new(theme::TITLEBAR_H))
         // Menus are drawn in the window, in Kept's own style, rather than by the system.
         .in_window_popup_menus(true)
@@ -1250,6 +1270,7 @@ pub fn run() {
         s.quick = None;
         s.popover = None;
         s.handles.borrow_mut().clear();
+        viewer3d::forget();
         let mut ctx = s.store.ui_context();
         ctx.window_open = false;
         s.store.set_ui_context(ctx);

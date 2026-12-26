@@ -30,6 +30,11 @@ anthropic = { version = "0.5.0", default-features = false, features = ["reqwest"
 schemars = "1.2.3"
 tokio = { version = "1.55.0", features = ["rt"] }
 base64 = "0.23.1"
+# 3D models: glTF, OBJ and STL.
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
+tobj = { version = "4", default-features = false }
+stl_io = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

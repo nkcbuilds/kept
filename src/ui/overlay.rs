@@ -274,6 +274,7 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                     let _ = tx.open_url(&url);
                 }))
         }
+        Kind::File if crate::model3d::is_model(&it.ext) => model_stage(s, q, &it, file.clone(), preview.clone().or(thumb.clone()), ww, wh),
         Kind::File => {
             let pic = preview.clone().or(thumb.clone()).and_then(|p| s.image(&p, max_pt));
             let stage_h = (wh - th::TITLEBAR_H - 150.0).max(120.0);
@@ -343,8 +344,10 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                 )
         }
     };
-    // A picture that zooms fills the whole stage edge to edge; everything else sits padded.
-    let zooms = it.kind == Kind::Image && !q.comments && it.width > 0 && it.height > 0 && it.ext != "svg";
+    // A picture that zooms fills the whole stage edge to edge, as does a 3D model; everything
+    // else sits padded.
+    let model = it.kind == Kind::File && crate::model3d::is_model(&it.ext);
+    let zooms = (it.kind == Kind::Image && !q.comments && it.width > 0 && it.height > 0 && it.ext != "svg") || model;
     let meta = [
         (it.width > 0).then(|| format!("{} × {}", it.width, it.height)),
         (it.pages > 0).then(|| if it.pages == 1 { "1 page".to_string() } else { format!("{} pages", it.pages) }),
@@ -444,7 +447,201 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(nav("ql-prev", &ic::CHEVRON_LEFT, -1, Some(18.0)))
         .child(nav("ql-next", &ic::CHEVRON_RIGHT, 1, if q.comments && it.kind == Kind::Image { Some(ww - COMMENTS_W - 62.0) } else { None }))
-        .children(zooms.then(|| zoom_bar(q, ww)))
+        .children((zooms && !model).then(|| zoom_bar(q, ww)))
+        .children(model.then(|| model_bar(q, ww)))
+}
+
+/// Quick Look's stage for a 3D model: the GPU draws it at an effect slot that takes the
+/// gestures. Drag turns it, right-drag (or Shift+drag) moves it, the wheel zooms, and a
+/// double-click (or R) goes back to the first view. Until the model has loaded, its thumbnail
+/// stands in.
+fn model_stage(s: &State, q: &super::QuickLook, it: &crate::model::Item, file: Option<std::path::PathBuf>, poster: Option<std::path::PathBuf>, ww: f32, wh: f32) -> El {
+    let (sw, sh) = (ww, (wh - th::TITLEBAR_H).max(100.0));
+    let mut m = q.model.borrow_mut();
+    if m.mesh.is_none() && m.error.is_none() && !m.loading {
+        match file {
+            Some(path) => {
+                m.loading = true;
+                let (id, ext, aspect) = (it.id.clone(), it.ext.clone(), sw / sh);
+                let landed = move |s: &mut State, r: Result<std::sync::Arc<crate::model3d::Mesh>, String>| {
+                    let Some(q) = s.quick.as_mut().filter(|q| q.id == id) else { return };
+                    let m = q.model.get_mut();
+                    m.loading = false;
+                    match r {
+                        Ok(mesh) => {
+                            let home = crate::model3d::fit(&mesh, crate::model3d::Camera::default(), aspect);
+                            (m.cam, m.home, m.from) = (home, home, home);
+                            m.mesh = Some(mesh);
+                        }
+                        Err(e) => m.error = Some(e),
+                    }
+                };
+                let job = move || super::viewer3d::load(&path, &ext);
+                match s.handle.clone().filter(|_| !rune::is_headless()) {
+                    Some(h) => {
+                        std::thread::Builder::new()
+                            .name("kept-model".into())
+                            .spawn(move || {
+                                let r = job();
+                                h.update(move |s: &mut State, _| landed(s, r));
+                            })
+                            .ok();
+                    }
+                    // A snapshot waits for the model.
+                    None => {
+                        drop(m);
+                        let r = job();
+                        // Views can't change state; a snapshot keeps the mesh in the cell.
+                        let mut m = q.model.borrow_mut();
+                        m.loading = false;
+                        match r {
+                            Ok(mesh) => {
+                                let home = crate::model3d::fit(&mesh, crate::model3d::Camera::default(), sw / sh);
+                                (m.cam, m.home, m.from) = (home, home, home);
+                                m.mesh = Some(mesh);
+                            }
+                            Err(e) => m.error = Some(e),
+                        }
+                        return model_stage(s, q, it, None, poster, ww, wh);
+                    }
+                }
+            }
+            None => m.error = Some("The file isn't in the library's folder.".into()),
+        }
+    }
+    let ready = m.mesh.is_some();
+    if ready {
+        super::viewer3d::show(super::viewer3d::Scene { mesh: m.mesh.clone(), cam: m.cam, wire: m.wire });
+    }
+    let error = m.error.clone();
+    let failed = error.is_some();
+    drop(m);
+    let poster_img = (!ready).then(|| poster.and_then(|p| s.image(&p, 1024))).flatten();
+    let slot = rune::effect(super::viewer3d::SLOT)
+        .key(format!("ql-3d-{}", it.id))
+        .absolute(0.0, 0.0)
+        .size(sw, sh)
+        .cursor(Cursor::Grab)
+        .pointer_buttons([rune::PointerButton::Secondary, rune::PointerButton::Middle])
+        .on_wheel(|s: &mut State, w, tx: &mut Tx| {
+            let Some(q) = s.quick.as_mut() else { return false };
+            let m = q.model.get_mut();
+            let f = (1.0 + w.dy * 0.0035).clamp(0.5, 2.0);
+            m.cam.zoom = (m.cam.zoom / f).clamp(0.03, 8.0);
+            tx.animated();
+            true
+        })
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            let Some(q) = s.quick.as_mut() else { return };
+            let m = q.model.get_mut();
+            let pan = tx.button() != rune::PointerButton::Primary || d.press_mods.shift;
+            match d.phase {
+                rune::Phase::Down => m.from = m.cam,
+                rune::Phase::Move if pan => {
+                    // A point under the pointer stays under it: world units per point at the
+                    // depth looked at, in model radii.
+                    let k = 2.0 * (crate::model3d::FOV * 0.5).tan() / (crate::model3d::FOV * 0.5).sin() * 1.08 * m.from.zoom / sh;
+                    m.cam.pan = [m.from.pan[0] - d.dx * k, m.from.pan[1] + d.dy * k];
+                }
+                rune::Phase::Move => {
+                    m.cam.yaw = m.from.yaw - d.dx * 0.0085;
+                    m.cam.pitch = (m.from.pitch + d.dy * 0.0085).clamp(-1.52, 1.52);
+                }
+                rune::Phase::Up if d.clicks == 2 && d.dx.abs() < 4.0 && d.dy.abs() < 4.0 => m.cam = m.home,
+                _ => {}
+            }
+        });
+    el().key("ql-3d")
+        .size(sw, sh)
+        .clip_rounded(0.0)
+        .children(poster_img.map(|img| {
+            let side = (sw.min(sh) * 0.8).floor();
+            el().absolute(((sw - side) / 2.0).floor(), ((sh - side) / 2.0).floor()).size(side, side).pixels_fit(img.pixels(), SurfaceFit::Fit).opacity(0.55).inert()
+        }))
+        .child(slot)
+        .children(error.map(|e| {
+            col().absolute_frac(0.5, 0.5)
+                .w(420.0)
+                .ml(-210.0)
+                .mt(-60.0)
+                .gap(12.0)
+                .items_center()
+                .inert()
+                .child(icon(&ic::FILE, 40.0).color(th::muted()))
+                .child(text(e).font(th::BODY).color(th::muted()).wrap().align(rune::Align::Center))
+        }))
+        .children((!ready && !rune::is_headless() && !failed).then(|| {
+            text("Loading model…").font(th::SMALL_M).color(th::muted()).absolute_frac(0.5, 1.0).mt(-72.0).inert()
+        }))
+}
+
+/// `12,345`.
+fn thousands(v: usize) -> String {
+    let s = v.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The controls under a 3D model: back to the first view, the wireframe, and what's in it.
+fn model_bar(q: &super::QuickLook, ww: f32) -> El {
+    let m = q.model.borrow();
+    let info = m.mesh.as_ref().map(|mesh| {
+        let i = &mesh.info;
+        let n = |v: usize, one: &str, many: &str| if v == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(v)) };
+        let mut parts = vec![n(i.triangles, "triangle", "triangles")];
+        if i.materials > 0 {
+            parts.push(n(i.materials, "material", "materials"));
+        }
+        if i.textures > 0 {
+            parts.push(n(i.textures, "texture", "textures"));
+        }
+        parts.join(" · ")
+    });
+    let wire = m.wire;
+    drop(m);
+    let button = |key: &str, label: &str, tip: &str, on: bool, f: fn(&mut super::Model3d)| {
+        el().key(key.to_string())
+            .h(30.0)
+            .px(11.0)
+            .radius(8.0)
+            .center()
+            .role("button")
+            .label(tip.to_string())
+            .help(tip.to_string())
+            .cursor(Cursor::Pointer)
+            .fill(if on { Color::srgba(0xffffff26) } else { Color::srgba(0x00000000) })
+            .hover_fill(Color::srgba(0xffffff1f))
+            .press_scale(0.95)
+            .child(text(label.to_string()).font(th::SMALL_M).color(if on { th::white() } else { Color::srgb(0xd6d6d6) }))
+            .on_press(move |s: &mut State| {
+                if let Some(q) = s.quick.as_mut() {
+                    f(q.model.get_mut());
+                }
+            })
+    };
+    let w = 420.0_f32.min(ww - 40.0);
+    row()
+        .key("ql-3d-bar")
+        .pin(Some((ww - w) / 2.0), None, None, Some(18.0))
+        .w(w)
+        .h(40.0)
+        .px(5.0)
+        .gap(2.0)
+        .items_center()
+        .radius(12.0)
+        .fill(Color::srgba(0x2a2a2ae6))
+        .border(1.0, Color::srgba(0xffffff14))
+        .shadow(8.0, 24.0, Color::srgba(0x00000080))
+        .child(button("ql-3d-reset", "Reset view", "Back to the first view (R or double-click)", false, |m| m.cam = m.home))
+        .child(button("ql-3d-wire", "Wireframe", "Show the edges (W)", wire, |m| m.wire = !m.wire))
+        .child(el().grow(1.0))
+        .children(info.map(|t| text(t).font(th::SMALL.features("'tnum' 1")).color(th::muted()).truncate().shrink().pr(10.0)))
 }
 
 /// The zoom controls under a picture in Quick Look: out, the scale (press it for actual

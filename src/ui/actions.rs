@@ -82,6 +82,11 @@ fn quick_zooms(s: &State) -> bool {
     !q.comments && s.store.lock().get(&q.id).is_some_and(|it| it.kind == crate::model::Kind::Image)
 }
 
+fn quick_model(s: &State) -> bool {
+    let Some(q) = &s.quick else { return false };
+    s.store.lock().get(&q.id).is_some_and(|it| it.kind == crate::model::Kind::File && crate::model3d::is_model(&it.ext))
+}
+
 pub fn close_quick(s: &mut State) {
     if let Some(q) = s.quick.take()
         && let Some(p) = q.player
@@ -166,6 +171,18 @@ pub fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         _ if s.modal.is_some() => false,
+        // A 3D model in Quick Look: R back to the first view, W for the wireframe.
+        Key::Text(t) if plain && quick_model(s) && matches!(t.as_str(), "r" | "R" | "w" | "W") => {
+            if let Some(q) = s.quick.as_mut() {
+                let m = q.model.get_mut();
+                if t.eq_ignore_ascii_case("r") {
+                    m.cam = m.home;
+                } else {
+                    m.wire = !m.wire;
+                }
+            }
+            true
+        }
         Key::Text(t) if plain && s.quick.is_some() && (t == "c" || t == "C") => {
             if let Some(q) = s.quick.as_mut() {
                 q.comments = !q.comments;

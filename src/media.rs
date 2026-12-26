@@ -87,7 +87,11 @@ pub fn start(store: &Store) {
         lib.data
             .items
             .iter()
-            .filter(|it| it.file.is_some() && it.thumb.is_none() && !it.thumb_failed && it.kind != Kind::Note)
+            .filter(|it| {
+                (it.file.is_some() && it.thumb.is_none() && !it.thumb_failed && it.kind != Kind::Note)
+                    // 3D models saved before Kept drew its own thumbnails.
+                    || (it.file.is_some() && crate::model3d::is_model(&it.ext) && !it.thumb.as_deref().is_some_and(|t| t.contains(".m3d.")))
+            })
             .map(|it| it.id.clone())
             .collect()
     };
@@ -469,6 +473,15 @@ fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
         e if RAW_EXTS.contains(&e) => {
             if let Some((img, dims)) = raw_preview(src) {
                 return picture_result(img, thumbs, id, dims);
+            }
+        }
+        e if crate::model3d::is_model(e) => {
+            // Drawn by Kept itself, from the same angle Quick Look opens at. The thumbnail's
+            // name marks it as Kept's own, so older ones (from Windows) are made again.
+            if let Some((img, _)) = crate::model3d::thumbnail(src, e, 1024) {
+                let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, &format!("{id}.m3d"), None);
+                (r.width, r.height) = (0, 0);
+                return r;
             }
         }
         "ttf" | "otf" | "ttc" => {

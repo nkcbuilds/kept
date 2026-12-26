@@ -20,6 +20,7 @@ mod library;
 mod mcp;
 mod media;
 mod model;
+mod model3d;
 mod net;
 mod ops;
 mod plugins;
