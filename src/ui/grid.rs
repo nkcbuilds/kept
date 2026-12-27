@@ -391,6 +391,12 @@ fn jobs(s: &State) -> Option<El> {
                         .child(el().size(8.0, 8.0).mt(5.0).radius(4.0).fill(if failed { th::danger() } else { th::accent() }))
                         .child(text(text_).font(th::SMALL_M.lh(18.0)).color(th::white()).wrap().grow(1.0).shrink().min_w(0.0)),
                 )
+                .children(j.ai_setup.then(|| {
+                    row().w_full().pl(17.0).child(button(&format!("job-fix-{}", j.id), "Open Settings › AI", false, |s: &mut State, _| {
+                        s.modal = Some(super::Modal::Settings { tab: super::tab::AI });
+                        actions::ai_check(s);
+                    }))
+                }))
                 .children((!failed).then(|| {
                     el().w_full().h(3.0).radius(2.0).fill(Color::srgba(0xffffff1a)).child(el().w(((w - 24.0) * j.progress.clamp(0.03, 1.0)).round()).h(3.0).radius(2.0).fill(th::accent()))
                 })),

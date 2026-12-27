@@ -1193,6 +1193,8 @@ pub struct Job {
     /// 0 to 1.
     pub progress: f32,
     pub error: Option<String>,
+    /// The error is fixed in Settings › AI (signing in again, say), so the card offers it.
+    pub ai_setup: bool,
 }
 
 #[derive(Clone)]
@@ -1232,7 +1234,7 @@ impl Store {
 
     pub fn job_start(&self, label: &str) -> u64 {
         let id = self.0.next_job.fetch_add(1, Ordering::Relaxed);
-        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Job { id, label: label.to_string(), progress: 0.0, error: None });
+        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Job { id, label: label.to_string(), progress: 0.0, error: None, ai_setup: false });
         self.ping();
         id
     }
@@ -1257,12 +1259,22 @@ impl Store {
 
     /// A job ended. A failure stays on screen a few seconds so it can be read.
     pub fn job_finish(&self, id: u64, error: Option<String>) {
+        self.job_end(id, error, false);
+    }
+
+    /// Fail a job with a problem fixed in Settings › AI; its card stays up longer and offers it.
+    pub fn job_fail_ai_setup(&self, id: u64, error: String) {
+        self.job_end(id, Some(error), true);
+    }
+
+    fn job_end(&self, id: u64, error: Option<String>, ai_setup: bool) {
         let failed = error.is_some();
         {
             let mut jobs = self.0.jobs.lock().unwrap_or_else(|e| e.into_inner());
             if failed {
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                     j.error = error;
+                    j.ai_setup = ai_setup;
                 }
             } else {
                 jobs.retain(|j| j.id != id);
@@ -1272,7 +1284,7 @@ impl Store {
         if failed {
             let store = self.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(8));
+                std::thread::sleep(std::time::Duration::from_secs(if ai_setup { 20 } else { 8 }));
                 store.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
                 store.ping();
             });

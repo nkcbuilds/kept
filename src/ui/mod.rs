@@ -428,6 +428,30 @@ pub struct AiUi {
     /// A long model list shown in full rather than its first few.
     pub all_models: bool,
     pub trial: Trial,
+    /// Signing in to Codex from Settings.
+    pub login: Login,
+}
+
+#[derive(Default)]
+pub enum Login {
+    #[default]
+    None,
+    /// Started; the number is the sign-in's, so a cancelled one's last word is ignored.
+    Starting(u64),
+    /// Waiting for the browser.
+    Browser(u64, String),
+    /// Waiting for the code to be typed on OpenAI's page.
+    Code { id: u64, url: String, code: String },
+    Failed(String),
+}
+
+impl Login {
+    pub fn id(&self) -> Option<u64> {
+        match self {
+            Login::Starting(id) | Login::Browser(id, _) | Login::Code { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]

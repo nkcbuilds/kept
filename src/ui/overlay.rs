@@ -1754,6 +1754,96 @@ fn settings_dialog(s: &State, tab: u8) -> El {
     )
 }
 
+/// Settings › AI's sign-in to Codex: Codex's own ChatGPT sign-in, which the Codex app and CLI
+/// share, started from here.
+fn codex_sign_in(s: &State, said: Option<&str>) -> El {
+    use super::Login;
+    let note = |t: &str| text(t.to_string()).font(th::SMALL.lh(18.0)).color(th::text()).wrap().w_full();
+    let faint = |t: &str| text(t.to_string()).font(th::SMALL.lh(17.0)).color(th::faint()).wrap().w_full();
+    let cancel = || button("ai-login-cancel", "Cancel", false, |s: &mut State, _| actions::ai_codex_login_cancel(s));
+    let start = |failed: Option<&str>| {
+        let why = if said == Some("Signed out") {
+            "OpenAI signed Codex out, so it can't answer until you sign in again. The Codex app and CLI use the same ChatGPT account, so they'll work again too."
+        } else {
+            "Codex uses your ChatGPT account. Sign in once here, and the Codex app and CLI are signed in too."
+        };
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(note(why))
+            .children(failed.map(|e| text(format!("Signing in didn't work: {e}")).font(th::SMALL.lh(18.0)).color(th::danger()).wrap().w_full()))
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(button("ai-login", "Sign in with ChatGPT", true, |s: &mut State, _| actions::ai_codex_login(s, false)))
+                    .child(button("ai-login-code", "Use a code instead", false, |s: &mut State, _| actions::ai_codex_login(s, true)))
+                    .child(el().grow(1.0))
+                    .child(button("ai-recheck", if s.ai.checking { "Checking…" } else { "Check again" }, false, |s: &mut State, _| actions::ai_check(s))),
+            )
+            .child(faint("Use a code if signing in through the browser keeps ending this way, or if the page can't reach Kept."))
+    };
+    match &s.ai.login {
+        Login::None => start(None),
+        Login::Failed(e) => start(Some(e.as_str())),
+        Login::Starting(_) => col().w_full().gap(10.0).child(note("Opening OpenAI's sign-in page…")).child(row().gap(8.0).child(cancel())),
+        Login::Browser(_, url) => {
+            let url = url.clone();
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(note("Finish signing in on the page that opened in your browser. Kept carries on by itself once you're done."))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(button("ai-login-open", "Open the page again", false, move |_: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(&url);
+                        }))
+                        .child(cancel()),
+                )
+        }
+        Login::Code { url, code, .. } => {
+            let (url, copy) = (url.clone(), code.clone());
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(note("On OpenAI's page, sign in and enter this code:"))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .items_center()
+                        .child(
+                            el().key("ai-login-code-box")
+                                .px(14.0)
+                                .h(40.0)
+                                .radius(10.0)
+                                .center()
+                                .fill(th::field())
+                                .border(1.0, th::line_strong())
+                                .child(text(code.clone()).font(th::HEAD).color(th::text()).single_line())
+                                .role("text")
+                                .label(format!("Code {code}")),
+                        )
+                        .child(button("ai-login-copy", "Copy", false, move |s: &mut State, tx: &mut Tx| {
+                            tx.copy(copy.clone());
+                            s.toast("Copied the code", tx);
+                        })),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(button("ai-login-open", "Open the page again", false, move |_: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(&url);
+                        }))
+                        .child(cancel()),
+                )
+                .child(faint("Kept carries on by itself once you've entered it. The code works for 15 minutes."))
+        }
+    }
+}
+
 fn ai_tab(s: &State) -> El {
     use crate::ai::{PROVIDERS, Provider};
     use super::Trial;
@@ -1840,11 +1930,13 @@ fn ai_tab(s: &State) -> El {
         (Provider::ClaudeCode, Some((false, "Not installed"))) => Some(("Install Claude Code", "Get it from claude.com/claude-code, then come back here.")),
         (Provider::ClaudeCode, Some((false, _))) => Some(("Sign in to Claude Code", "Open a terminal, run claude and sign in, then come back here.")),
         (Provider::Codex, Some((false, "Not installed"))) => Some(("Install Codex", "Get the Codex CLI from developers.openai.com/codex, then come back here.")),
-        (Provider::Codex, Some((false, _))) => Some(("Sign in to Codex", "Open a terminal, run codex login and sign in, then come back here.")),
         _ => None,
     };
     if let Some((title, h)) = setup {
         c = c.child(step(n, title)).child(check_again(h));
+        n += 1;
+    } else if p == Provider::Codex && (ready.is_some_and(|(r, _)| !r) || !matches!(s.ai.login, super::Login::None)) {
+        c = c.child(step(n, "Sign in to Codex")).child(codex_sign_in(s, ready.map(|(_, w)| w)));
         n += 1;
     }
     if p.uses_key() {

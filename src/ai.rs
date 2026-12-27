@@ -402,14 +402,201 @@ fn codex(model: &str, effort: &str, input: &Input) -> Result<Suggestion, Error> 
     let text = std::fs::read_to_string(&answer).unwrap_or_default();
     if !ok || text.trim().is_empty() {
         let msg = err.lines().chain(out.lines()).map(str::trim).rfind(|l| l.to_lowercase().contains("error")).map(str::to_string).or_else(|| first_line(&err)).unwrap_or_else(|| "no answer".into());
-        let l = msg.to_lowercase();
-        return Err(if l.contains("not logged in") || l.contains("codex login") || l.contains("401") {
-            Error::Setup("Codex isn't signed in. Open a terminal, run codex login, then try again.".into())
+        return Err(if codex_signed_out(&format!("{err}\n{out}")) {
+            Error::Setup(CODEX_SIGNED_OUT.into())
         } else {
-            Error::Item(format!("Codex: {}", msg.trim_start_matches("Error:").trim()))
+            Error::Item(format!("Codex: {}", msg.trim_start_matches("ERROR:").trim_start_matches("Error:").trim()))
         });
     }
     parse_json(&text).ok_or_else(|| Error::Item("Codex answered oddly".into()))
+}
+
+const CODEX_SIGNED_OUT: &str = "Codex is signed out, so it can't describe anything until you sign in again.";
+
+/// Whether what Codex said means its ChatGPT sign-in no longer works: never signed in, or
+/// signed out on OpenAI's side (a revoked or expired refresh token), which every call after
+/// would hit too.
+fn codex_signed_out(said: &str) -> bool {
+    let l = said.to_lowercase();
+    ["not logged in", "codex login", "sign in again", "log out and sign in", "refresh token", "token_revoked", "token_expired", "401 unauthorized"].iter().any(|w| l.contains(w))
+}
+
+/// Codex's app server, started for one conversation: Kept's way to ask it about the account
+/// and to sign in, as OpenAI's own apps do.
+struct AppServer {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: Receiver<serde_json::Value>,
+}
+
+impl AppServer {
+    fn start(exe: &Path) -> Result<AppServer, String> {
+        let mut c = Command::new(exe);
+        c.current_dir(scratch_dir()).arg("app-server");
+        hide(&mut c);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take();
+        let out = child.stdout.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Some(out) = out else { return };
+            for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut s = AppServer { child, stdin, rx };
+        s.send(&serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "kept", "title": "Kept", "version": env!("CARGO_PKG_VERSION")}}}));
+        s.answer(1, Duration::from_secs(20))?;
+        s.send(&serde_json::json!({"method": "initialized"}));
+        Ok(s)
+    }
+
+    fn send(&mut self, v: &serde_json::Value) {
+        if let Some(w) = self.stdin.as_mut() {
+            let _ = writeln!(w, "{v}");
+            let _ = w.flush();
+        }
+    }
+
+    /// The next message `want` picks out, within `limit`.
+    fn next(&self, want: impl Fn(&serde_json::Value) -> bool, limit: Duration) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(v) if want(&v) => return Ok(v),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return Err(format!("no answer in {} s", limit.as_secs())),
+                Err(RecvTimeoutError::Disconnected) => return Err("it stopped without answering".into()),
+            }
+        }
+    }
+
+    /// The reply to request `id`: its result, or the error's message.
+    fn answer(&self, id: u64, limit: Duration) -> Result<serde_json::Value, String> {
+        let v = self.next(|v| v["id"] == id && v.get("method").is_none(), limit)?;
+        match v.get("error") {
+            Some(e) if !e.is_null() => Err(e["message"].as_str().unwrap_or("it said no").to_string()),
+            _ => Ok(v["result"].clone()),
+        }
+    }
+}
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        // Closing its input ends it once it has written what it was writing (a refreshed
+        // sign-in, say); stopping it mid-write could lose the newest token. Kill it only if it
+        // hangs on.
+        self.stdin = None;
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Codex's sign-in, as its app server sees it: (ready, what to say in Settings).
+fn codex_account(exe: &Path) -> Result<(bool, String), String> {
+    let mut app = AppServer::start(exe)?;
+    app.send(&serde_json::json!({"id": 2, "method": "account/read", "params": {}}));
+    match app.answer(2, Duration::from_secs(30)) {
+        Ok(r) => Ok(match r["account"]["type"].as_str() {
+            Some("chatgpt") => {
+                let plan = r["account"]["planType"].as_str().filter(|p| !p.is_empty() && *p != "unknown").map(|p| {
+                    let mut c = p.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+                });
+                (true, plan.map(|p| format!("Signed in · {p}")).unwrap_or_else(|| "Signed in".into()))
+            }
+            Some("apiKey") => (true, "Signed in with an API key".into()),
+            Some(_) => (true, "Signed in".into()),
+            None if r["requiresOpenaiAuth"] == false => (true, "Ready".into()),
+            None => (false, "Not signed in".into()),
+        }),
+        Err(e) if codex_signed_out(&e) => Ok((false, "Signed out".into())),
+        Err(e) => Err(e),
+    }
+}
+
+/// A step in signing in to Codex from Kept.
+pub enum LoginStep {
+    /// Open this page; Codex hears back from the browser on its own.
+    Browser(String),
+    /// Open this page and type the code.
+    Code { url: String, code: String },
+    /// Signed in, or why not.
+    Done(Result<(), String>),
+}
+
+/// The sign-in under way, so Cancel can end it.
+static LOGIN: Mutex<Option<(u64, Sender<()>)>> = Mutex::new(None);
+
+/// Sign in to Codex with ChatGPT through its app server, the way OpenAI's apps do it: in the
+/// browser, or with a code typed on OpenAI's page (for when the browser way keeps failing).
+/// Runs until it's done or cancelled; `tell` hears each step with this sign-in's number,
+/// which it returns.
+pub fn codex_login(with_code: bool, tell: impl Fn(u64, LoginStep) + Send + 'static) -> u64 {
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let me = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some((_, old)) = LOGIN.lock().unwrap_or_else(|e| e.into_inner()).replace((me, stop_tx)) {
+        let _ = old.send(());
+    }
+    std::thread::spawn(move || {
+        let r = (|| {
+            let exe = find_cli(Provider::Codex).ok_or("Codex isn't installed")?;
+            let mut app = AppServer::start(&exe)?;
+            app.send(&serde_json::json!({"id": 2, "method": "account/login/start", "params": {"type": if with_code { "chatgptDeviceCode" } else { "chatgpt" }}}));
+            let r = app.answer(2, Duration::from_secs(30))?;
+            let login_id = r["loginId"].as_str().unwrap_or_default().to_string();
+            match (r["authUrl"].as_str(), r["verificationUrl"].as_str(), r["userCode"].as_str()) {
+                (Some(url), _, _) => tell(me, LoginStep::Browser(url.to_string())),
+                (_, Some(url), Some(code)) => tell(me, LoginStep::Code { url: url.to_string(), code: code.to_string() }),
+                _ => return Err("Codex didn't start signing in".to_string()),
+            }
+            // OpenAI's page waits up to about 15 minutes; so does Kept.
+            let deadline = Instant::now() + Duration::from_secs(15 * 60);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    app.send(&serde_json::json!({"id": 3, "method": "account/login/cancel", "params": {"loginId": login_id}}));
+                    let _ = app.answer(3, Duration::from_secs(5));
+                    return Err(String::new());
+                }
+                if Instant::now() > deadline {
+                    return Err("Signing in took too long. Try again.".into());
+                }
+                match app.next(|v| v["method"] == "account/login/completed", Duration::from_millis(250)) {
+                    Ok(v) if v["params"]["success"] == true => return Ok(()),
+                    Ok(v) => return Err(v["params"]["error"].as_str().unwrap_or("Signing in didn't finish").to_string()),
+                    Err(e) if e.starts_with("no answer") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        })();
+        let mut cur = LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.as_ref().is_some_and(|(id, _)| *id == me) {
+            *cur = None;
+        }
+        drop(cur);
+        tell(me, LoginStep::Done(r));
+    });
+    me
+}
+
+/// Stop the sign-in under way, if any.
+pub fn codex_login_cancel() {
+    if let Some((_, stop)) = LOGIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = stop.send(());
+    }
 }
 
 struct RemoveOnDrop(PathBuf);
@@ -626,8 +813,13 @@ fn converse(mut c: Command, lines: &[serde_json::Value], want: impl Fn(&serde_js
             Err(RecvTimeoutError::Disconnected) => break Err("it stopped without answering".into()),
         }
     };
-    // Closing its input ends it (even behind an npm .cmd launcher); kill makes sure.
+    // Closing its input ends it (even behind an npm .cmd launcher) once it has saved what it
+    // was saving, such as a refreshed sign-in; kill only if it hangs on.
     drop(stdin);
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until && !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
     let _ = child.kill();
     let _ = child.wait();
     found
@@ -674,15 +866,10 @@ fn claude_code_models() -> Result<Vec<ModelInfo>, String> {
 /// the list Codex keeps on disk.
 fn codex_models() -> Result<Vec<ModelInfo>, String> {
     let exe = find_cli(Provider::Codex).ok_or("Codex isn't installed")?;
-    let mut c = Command::new(&exe);
-    c.current_dir(scratch_dir()).arg("app-server");
-    let lines = [
-        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "kept", "title": "Kept", "version": env!("CARGO_PKG_VERSION")}}}),
-        serde_json::json!({"method": "initialized"}),
-        serde_json::json!({"id": 2, "method": "model/list", "params": {"limit": 100}}),
-    ];
-    let from_server = converse(c, &lines, |v| v["id"] == 2, Duration::from_secs(30)).and_then(|v| {
-        let data = v["result"]["data"].as_array().cloned().ok_or_else(|| v["error"]["message"].as_str().unwrap_or("no list").to_string())?;
+    let from_server = AppServer::start(&exe).and_then(|mut app| {
+        app.send(&serde_json::json!({"id": 2, "method": "model/list", "params": {"limit": 100}}));
+        let v = app.answer(2, Duration::from_secs(30))?;
+        let data = v["data"].as_array().cloned().ok_or("no list")?;
         Ok(data
             .iter()
             .filter(|m| m["hidden"] != true && m["inputModalities"].as_array().is_none_or(|a| a.iter().any(|x| x == "image")))
@@ -823,6 +1010,11 @@ pub fn status(p: Provider, local: &str) -> (bool, String) {
         }
         Provider::Codex => {
             let Some(exe) = find_cli(p) else { return (false, "Not installed".into()) };
+            // `codex login status` only reads the file, so it says signed in after OpenAI has
+            // ended the sign-in; the app server asks OpenAI.
+            if let Ok(r) = codex_account(&exe) {
+                return r;
+            }
             let mut c = Command::new(exe);
             c.args(["login", "status"]).current_dir(scratch_dir());
             match run(c, b"", Duration::from_secs(20)) {
@@ -1079,6 +1271,14 @@ pub fn enqueue(store: &Store, ids: Vec<String>) {
     }
 }
 
+/// Set when the user has just signed in again, so automatic tagging picks up at once.
+static RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let automatic tagging try again now, after a setup problem was fixed.
+pub fn resume() {
+    RESUME.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn worker(rx: Receiver<Task>) {
     // Items that failed this session, so automatic tagging doesn't keep trying them.
     let mut failed: HashSet<String> = HashSet::new();
@@ -1104,6 +1304,9 @@ fn worker(rx: Receiver<Task>) {
                 let s = current();
                 if !s.auto || Config::from_settings(&s).is_none() {
                     continue;
+                }
+                if RESUME.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    paused = None;
                 }
                 if let Some((when, at)) = &paused {
                     if *when == s && at.elapsed() < Duration::from_secs(600) {
@@ -1205,7 +1408,10 @@ fn run_batch(store: &Store, ids: Vec<String>, asked: bool, failed: &mut HashSet<
         (Some(e), n) if asked => Some(format!("Tagged {n} of {total}; {e}")),
         _ => None,
     };
-    store.job_finish(job, err);
+    match err {
+        Some(e) if setup => store.job_fail_ai_setup(job, e),
+        e => store.job_finish(job, e),
+    }
     !setup
 }
 
@@ -1220,6 +1426,20 @@ mod tests {
         }
         for n in ["Banking onboarding", "Swiss poster grid.jpg", "Retro Hardware Advent Calendar", "siddu", "3D CD Case Layout Modes"] {
             assert!(!generic_name(n), "{n:?} should be kept");
+        }
+    }
+
+    #[test]
+    fn codex_signed_out_errors() {
+        for said in [
+            "ERROR: Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+            "unexpected status 401 Unauthorized: Encountered invalidated oauth token for user, auth error code: token_revoked",
+            "Not logged in. Run codex login.",
+        ] {
+            assert!(codex_signed_out(said), "{said:?}");
+        }
+        for said in ["ERROR: stream disconnected before completion", "You've hit your usage limit.", "model not found"] {
+            assert!(!codex_signed_out(said), "{said:?}");
         }
     }
 

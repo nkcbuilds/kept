@@ -1629,6 +1629,45 @@ pub fn ai_remove_key(s: &mut State, tx: &mut Tx) {
     ai_check(s);
 }
 
+/// Sign in to Codex with ChatGPT: in the browser, or with a code typed on OpenAI's page.
+pub fn ai_codex_login(s: &mut State, with_code: bool) {
+    use super::Login;
+    let Some(h) = s.handle.clone() else { return };
+    let id = crate::ai::codex_login(with_code, move |id, step| {
+        h.update(move |s: &mut State, tx: &mut Tx| {
+            if s.ai.login.id() != Some(id) {
+                return;
+            }
+            match step {
+                crate::ai::LoginStep::Browser(url) => {
+                    let _ = tx.open_url(&url);
+                    s.ai.login = Login::Browser(id, url);
+                }
+                crate::ai::LoginStep::Code { url, code } => {
+                    let _ = tx.open_url(&url);
+                    s.ai.login = Login::Code { id, url, code };
+                }
+                crate::ai::LoginStep::Done(Ok(())) => {
+                    s.ai.login = Login::None;
+                    s.ai.trial = super::Trial::None;
+                    s.toast("Signed in to Codex", tx);
+                    crate::ai::resume();
+                    ai_check(s);
+                }
+                crate::ai::LoginStep::Done(Err(e)) => {
+                    s.ai.login = if e.is_empty() { Login::None } else { Login::Failed(e) };
+                }
+            }
+        });
+    });
+    s.ai.login = Login::Starting(id);
+}
+
+pub fn ai_codex_login_cancel(s: &mut State) {
+    crate::ai::codex_login_cancel();
+    s.ai.login = super::Login::None;
+}
+
 /// Try the shown provider on the selected item (or the newest picture) without changing it.
 pub fn ai_try(s: &mut State, tx: &mut Tx) {
     ai_commit(s);
