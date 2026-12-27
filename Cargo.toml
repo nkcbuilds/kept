@@ -1,6 +1,6 @@
 [package]
 name = "kept"
-version = "0.3.11"
+version = "0.3.12"
 edition = "2024"
 description = "Kept: a native visual-inspiration library for Windows, built on Rune."
 license = "MIT"
