@@ -224,7 +224,8 @@ fn summary(it: &Item) -> String {
         Some(if it.ext.is_empty() { it.kind.label().to_string() } else { it.ext.to_uppercase() }),
         (it.width > 0).then(|| format!("{} \u{d7} {}", it.width, it.height)),
         (it.size > 0).then(|| human_size(it.size)),
-        (it.duration > 0.0).then(|| format!("{}:{:02}", (it.duration as u64) / 60, (it.duration as u64) % 60)),
+        // Rounded, as the tile's badge and Quick Look's timeline show it.
+        (it.duration > 0.0).then(|| super::clock(it.duration.round())),
     ]
     .into_iter()
     .flatten()

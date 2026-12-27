@@ -387,11 +387,17 @@ fn codex(model: &str, effort: &str, input: &Input) -> Result<Suggestion, Error> 
     }
     c.arg("--output-schema").arg(&schema).arg("-o").arg(&answer);
     c.args(["--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--ignore-rules", "--no-read-memories", "--no-subagents", "--web-search", "disabled", "--color", "never"]);
+    // Leave the user's config.toml out (the sign-in still comes from Codex's folder): its MCP
+    // servers and plugins would start for every item, its notify hook would go off after each
+    // one, and its model may be one the plan can't use. Kept names the model itself.
+    if codex_exec_takes(&exe, "--ignore-user-config") {
+        c.arg("--ignore-user-config");
+    }
     if !model.is_empty() {
         c.args(["-m", model]);
     }
     if !effort.is_empty() {
-        if codex_takes_effort(&exe) {
+        if codex_exec_takes(&exe, "--effort") {
             c.args(["--effort", effort]);
         } else {
             c.arg("-c").arg(format!("model_reasoning_effort={effort}"));
@@ -916,14 +922,17 @@ fn codex_cached_models() -> Option<Vec<ModelInfo>> {
     (!list.is_empty()).then_some(list)
 }
 
-/// Whether this Codex takes --effort (newer ones; older ones read it from -c).
-fn codex_takes_effort(exe: &Path) -> bool {
-    static TAKES: OnceLock<bool> = OnceLock::new();
-    *TAKES.get_or_init(|| {
+/// Whether this Codex's `exec` takes `flag` (newer ones take --effort and
+/// --ignore-user-config; older ones read effort from -c).
+fn codex_exec_takes(exe: &Path, flag: &str) -> bool {
+    static HELP: OnceLock<String> = OnceLock::new();
+    HELP.get_or_init(|| {
         let mut c = Command::new(exe);
         c.args(["exec", "--help"]).current_dir(scratch_dir());
-        run(c, b"", Duration::from_secs(20)).is_ok_and(|(_, out, _)| out.contains("--effort"))
+        run(c, b"", Duration::from_secs(20)).map(|(_, out, _)| out).unwrap_or_default()
     })
+    .split(|ch: char| ch.is_whitespace() || ch == ',')
+    .any(|w| w == flag)
 }
 
 /// The Claude models the key can use that read pictures, newest first, with their effort levels.
