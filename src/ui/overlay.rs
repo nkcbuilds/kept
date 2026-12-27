@@ -521,7 +521,10 @@ fn media_bar(s: &State, q: &super::QuickLook, it: &crate::model::Item, strip: Op
                 .live_offset(&v.knob)
                 .inert(),
         )
-        .on_pointer_move_local(move |s: &mut State, e, _| {
+        // Instant, as a drag's moves are: the preview and the hover shade follow the pointer
+        // rather than gliding after it on the layout spring.
+        .on_pointer_move_local(move |s: &mut State, e, tx| {
+            tx.instant();
             if let Some(q) = s.quick.as_mut() {
                 let f = (e.x / track_w).clamp(0.0, 1.0);
                 if q.video.hover.is_none_or(|h| ((h - f) * track_w).abs() >= 1.0) {
@@ -529,7 +532,8 @@ fn media_bar(s: &State, q: &super::QuickLook, it: &crate::model::Item, strip: Op
                 }
             }
         })
-        .on_hover_change(|s: &mut State, inside, _| {
+        .on_hover_change(|s: &mut State, inside, tx| {
+            tx.instant();
             if !inside && let Some(q) = s.quick.as_mut() {
                 q.video.hover = None;
             }

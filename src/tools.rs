@@ -19,13 +19,18 @@ pub fn dir() -> PathBuf {
     base.join("Kept").join("tools")
 }
 
+/// No console window, and an empty input: Kept has no console, so a tool would otherwise get
+/// an invalid input handle, and yt-dlp stops on it with "[Errno 22] Invalid argument".
 #[cfg(windows)]
 fn hide(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c.stdin(Stdio::null());
 }
 #[cfg(not(windows))]
-fn hide(_: &mut Command) {}
+fn hide(c: &mut Command) {
+    c.stdin(Stdio::null());
+}
 
 fn runs(exe: &Path, arg: &str) -> bool {
     let mut c = Command::new(exe);
@@ -107,7 +112,11 @@ pub fn ensure(status: &dyn Fn(&str, f32)) -> Result<Tools, String> {
             c.arg("-U").stdout(Stdio::null()).stderr(Stdio::null());
             hide(&mut c);
             let _ = c.status();
-            let _ = std::fs::write(&stamp, b"");
+            // The time goes in as well as on the file: writing an empty file over an empty
+            // one leaves its modified time alone on Windows, so it would update every time.
+            let now = std::time::SystemTime::now();
+            let _ = std::fs::write(&stamp, format!("{}", now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+            let _ = std::fs::File::options().write(true).open(&stamp).and_then(|f| f.set_modified(now));
         }
     }
     Ok(Tools { ytdlp, ffmpeg, deno })
@@ -189,8 +198,10 @@ pub struct Video {
 
 /// Download the video on `page` into `out_dir` at the best quality, preferring what Windows
 /// plays natively (H.264 and AAC) when the sizes are the same, merged into one MP4.
-/// `cookies` is a Netscape cookie file for sites that need the user signed in.
-pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &Path, cookies: Option<&Path>, on_title: &dyn Fn(&str), progress: &dyn Fn(f32)) -> Result<Video, String> {
+/// `single_file` takes a format that is one whole file (X's MP4s) over streams in pieces
+/// (HLS), at the same size. `cookies` is a Netscape cookie file for sites that need the user
+/// signed in.
+pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &Path, single_file: bool, cookies: Option<&Path>, on_title: &dyn Fn(&str), progress: &dyn Fn(f32)) -> Result<Video, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut c = Command::new(&tools.ytdlp);
     // One video: the page's, or the `index`th of a post with several.
@@ -202,7 +213,8 @@ pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &P
     c.args(["--newline", "--progress", "--no-mtime", "--no-part", "--no-warnings"])
         // YouTube's player checks are solved by a script yt-dlp fetches and runs in deno.
         .args(["--remote-components", "ejs:github"])
-        .args(["-f", "bv*+ba/b", "-S", "res,fps,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"])
+        .args(["-f", if single_file { "b[protocol=https]/b[protocol=http]/bv*+ba/b" } else { "bv*+ba/b" }])
+        .args(["-S", "res,fps,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"])
         .args(["--progress-template", "download:KEPT %(progress._percent_str)s"])
         .args(["--print", "before_dl:KEPTTITLE %(title)s"])
         .args(["--print", "after_move:KEPTFILE %(filepath)s"])
@@ -218,23 +230,29 @@ pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &P
         c.arg("--cookies").arg(k);
     }
     c.arg("--").arg(page);
+    // UTF-8 out: without a console yt-dlp writes in the ANSI code page, and a title with a
+    // curly quote, an emoji or Japanese wouldn't come through.
+    c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     hide(&mut c);
     let mut child = c.spawn().map_err(|e| format!("couldn't start yt-dlp: {e}"))?;
     let stderr = child.stderr.take();
     let errs = std::thread::spawn(move || {
-        let mut s = String::new();
+        let mut b = Vec::new();
         if let Some(mut e) = stderr {
-            let _ = e.read_to_string(&mut s);
+            let _ = e.read_to_end(&mut b);
         }
-        s
+        String::from_utf8_lossy(&b).into_owned()
     });
     let (mut title, mut file) = (String::new(), None);
     // Several downloads (video, then audio) each count 0→100; show the video's, then hold.
     let mut stream = 0;
     let mut last = 0.0f32;
     if let Some(out) = child.stdout.take() {
-        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+        // Read to the end, as bytes: stopping at a line that isn't UTF-8 would close the pipe,
+        // and yt-dlp fails its next write ("[Errno 22] Invalid argument") and the download.
+        for line in std::io::BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
             let line = line.trim();
             if let Some(p) = line.strip_prefix("KEPT ") {
                 if let Ok(v) = p.trim().trim_end_matches('%').trim().parse::<f32>() {
@@ -259,6 +277,8 @@ pub fn download_video(tools: &Tools, page: &str, index: Option<u32>, out_dir: &P
     match file.filter(|p| p.is_file()) {
         Some(path) if status.success() => Ok(Video { path, title, url: page.to_string() }),
         _ => {
+            // All of it, for the log; the window shows its last error.
+            eprintln!("kept: yt-dlp couldn't download {page}:\n{}", errs.trim_end());
             let why = errs.lines().filter(|l| l.contains("ERROR")).last().unwrap_or(errs.lines().last().unwrap_or("")).replace("ERROR: ", "");
             Err(if why.trim().is_empty() { "yt-dlp couldn't download this video".into() } else { why.trim().chars().take(300).collect() })
         }

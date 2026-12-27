@@ -69,9 +69,25 @@
 
   // ---------- X (Twitter) ----------
   const onX = () => /(^|\.)(x|twitter)\.com$/.test(location.hostname);
+  // The post an element is in. X's docked player keeps a video playing in a corner once its
+  // post scrolls away, outside every post, so a docked video is matched to the post showing
+  // the same media: its id is in the poster's address (…/amplify_video_thumb/<id>/…).
+  const X_MEDIA = /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|tweet_video)\/(\d+)/;
+  function xArticle(el) {
+    const art = el && el.closest && el.closest('article');
+    if (art || !el || el.tagName !== 'VIDEO') return art || null;
+    const m = X_MEDIA.exec(el.poster || '') || X_MEDIA.exec(el.currentSrc || el.src || '');
+    if (!m) return null;
+    for (const a of document.querySelectorAll('article')) {
+      for (const e of a.querySelectorAll('video[poster], img[src]')) {
+        if ((e.getAttribute('poster') || e.getAttribute('src') || '').includes(`/${m[1]}/`)) return a;
+      }
+    }
+    return null;
+  }
   // The post a video or picture belongs to, and its text, for the saved item's link and name.
   function xPost(el) {
-    const art = el && el.closest && el.closest('article');
+    const art = xArticle(el);
     if (!art) return null;
     const link = [...art.querySelectorAll('a[href*="/status/"]')].find((a) => a.querySelector('time')) || art.querySelector('a[href*="/status/"]');
     const text = (art.querySelector('[data-testid="tweetText"]') || {}).textContent || '';
@@ -390,7 +406,7 @@
     const base = { pageUrl: (post && post.url) || location.href, title: titleOf(d.el), rect: viewRect(d.el) };
     if (d.kind === 'video' && !d.src) {
       // A post with several videos: which one (yt-dlp counts them from 1).
-      const art = onX() && d.el.closest('article');
+      const art = onX() && xArticle(d.el);
       const all = art ? [...art.querySelectorAll('video')] : [];
       const videoIndex = all.length > 1 ? all.indexOf(d.el) + 1 : 0;
       return { ...base, mediaType: 'video', srcUrl: '', videoPage: videoPage(d.el), videoIndex, frame: frameOf(d.el) };

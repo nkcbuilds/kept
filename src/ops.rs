@@ -110,17 +110,41 @@ pub fn save_page_video(store: &Store, page: &str, index: Option<u32>, cookies: V
     let (store, page, opts) = (store.clone(), page.to_string(), opts.clone());
     std::thread::spawn(move || {
         let job = store.job_start(&format!("Getting the video from {}", host(&page)));
-        let dir = store.root().join(".downloads");
+        // Its own folder, so what a failed try leaves behind (pieces of a stream) goes with it.
+        let dir = store.root().join(".downloads").join(crate::library::new_id());
         let r = (|| {
             let tools = crate::tools::ensure(&|what, f| store.job_update(job, Some(what), f))?;
             store.job_update(job, Some(&format!("Downloading the video from {}", host(&page))), 0.0);
             let _ = std::fs::create_dir_all(&dir);
-            let jar = (!cookies.is_empty()).then(|| dir.join(format!("{}.cookies.txt", crate::library::new_id()))).filter(|p| crate::tools::cookie_file(&cookies, p).is_ok());
-            let v = crate::tools::download_video(&tools, &page, index, &dir, jar.as_deref(), &|t| store.job_update(job, Some(&format!("Downloading \u{201c}{t}\u{201d}")), 0.0), &|f| store.job_update(job, None, f));
-            if let Some(j) = &jar {
-                let _ = std::fs::remove_file(j);
+            let jar = (!cookies.is_empty()).then(|| dir.join("cookies.txt")).filter(|p| crate::tools::cookie_file(&cookies, p).is_ok());
+            // X keeps each size as one whole MP4 as well as a stream in pieces; the whole file
+            // is as sharp and doesn't stop halfway when a piece is refused.
+            let on_x = is_x(&page);
+            let mut tries: Vec<(bool, bool)> = vec![(on_x, true)];
+            // Then the other kind of format, then (if it went signed in) signed out: a site
+            // can answer a signed-in request with a stream it won't let through.
+            tries.push((!on_x, true));
+            if jar.is_some() {
+                tries.push((on_x, false));
             }
-            let v = v?;
+            let mut last = String::new();
+            let mut got = None;
+            for (single_file, signed_in) in tries {
+                let v = crate::tools::download_video(&tools, &page, index, &dir, single_file, jar.as_deref().filter(|_| signed_in), &|t| store.job_update(job, Some(&format!("Downloading \u{201c}{t}\u{201d}")), 0.0), &|f| store.job_update(job, None, f));
+                match v {
+                    Ok(v) => {
+                        got = Some(v);
+                        break;
+                    }
+                    // Nothing to download there: trying again won't find one.
+                    Err(e) if no_video_there(&e) => {
+                        last = e;
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            let v = got.ok_or(last)?;
             let mut o = opts.clone();
             if o.name.is_none() && !v.title.is_empty() {
                 o.name = Some(v.title.clone());
@@ -130,11 +154,11 @@ pub fn save_page_video(store: &Store, page: &str, index: Option<u32>, cookies: V
             }
             o.source_url = v.url.clone();
             let added = store.add_file(&v.path, &o).map_err(|e| e.to_string());
-            let _ = std::fs::remove_file(&v.path);
             let id = added?;
             store.process(&id);
             Ok::<String, String>(id)
         })();
+        let _ = std::fs::remove_dir_all(&dir);
         match r {
             Ok(_) => store.job_finish(job, None),
             Err(e) => {
@@ -146,10 +170,26 @@ pub fn save_page_video(store: &Store, page: &str, index: Option<u32>, cookies: V
                     enrich_link(&store, &id, Some(shot));
                 }
                 let tail = if kept_frame { " Kept the frame with a link instead." } else { "" };
-                store.job_finish(job, Some(format!("Couldn't download the video: {e}.{tail}")));
+                let why = if no_video_there(&e) && is_x(&page) {
+                    "that post has no video of its own (it may be in a post above it)".to_string()
+                } else {
+                    e.trim_end_matches('.').to_string()
+                };
+                store.job_finish(job, Some(format!("Couldn't download the video: {why}.{tail}")));
             }
         }
     });
+}
+
+/// An X (Twitter) page.
+fn is_x(page: &str) -> bool {
+    matches!(host(page).to_ascii_lowercase().as_str(), "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com")
+}
+
+/// yt-dlp found the page but no video on it (a post with only text or pictures).
+fn no_video_there(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("no video could be found") || l.contains("no video formats found") || l.contains("there's no video in this")
 }
 
 pub fn save_url(store: &Store, url: &str, referer: Option<&str>, opts: &AddOpts) -> Result<String, String> {
@@ -243,5 +283,26 @@ pub fn enrich_link_sync(store: &Store, id: &str, screenshot: Option<Vec<u8>>, in
         } else {
             store.process(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_pages() {
+        for u in ["https://x.com/a/status/1", "https://twitter.com/a/status/1", "https://www.x.com/a/status/1", "https://mobile.twitter.com/a/status/1"] {
+            assert!(is_x(u), "{u}");
+        }
+        for u in ["https://notx.com/a", "https://youtube.com/watch?v=1", "https://x.company.com/"] {
+            assert!(!is_x(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn posts_without_a_video() {
+        assert!(no_video_there("[twitter] 2137099662205042719: No video could be found in this tweet"));
+        assert!(!no_video_there("unable to download video data: HTTP Error 403: Forbidden"));
     }
 }

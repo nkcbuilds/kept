@@ -636,7 +636,11 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
         let (id, id2) = (c.id.clone(), c.id.clone());
         let tile_w = c.w;
         body = body
-            .on_pointer_move_local(move |s: &mut State, p, _| {
+            // Instant: a pointer move's change would otherwise play on Rune's layout spring,
+            // and the filmstrip would slide from frame to frame (two frames on the tile at
+            // once, the bar hidden under them) instead of cutting to the one under the pointer.
+            .on_pointer_move_local(move |s: &mut State, p, tx| {
+                tx.instant();
                 let f = (p.x / p.w.max(1.0)).clamp(0.0, 0.999);
                 let frame = (f * n as f32) as u32;
                 // A new frame, or the pointer moved a point: the bar glides with it.
@@ -645,7 +649,8 @@ fn tile(s: &State, c: &Cell, h: f32, layout: Layout, labels: bool) -> El {
                     s.scrub = Some((id.clone(), frame, f));
                 }
             })
-            .on_hover_change(move |s: &mut State, inside, _| {
+            .on_hover_change(move |s: &mut State, inside, tx| {
+                tx.instant();
                 if !inside && s.scrub.as_ref().is_some_and(|(i, ..)| *i == id2) {
                     s.scrub = None;
                 }

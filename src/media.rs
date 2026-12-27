@@ -881,9 +881,13 @@ pub fn ffmpeg() -> Option<PathBuf> {
 fn hide_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // An empty input: Kept has no console to hand on, and ffmpeg reads its input for keys.
+    c.stdin(std::process::Stdio::null());
 }
 #[cfg(not(windows))]
-fn hide_window(_: &mut Command) {}
+fn hide_window(c: &mut Command) {
+    c.stdin(std::process::Stdio::null());
+}
 
 fn video_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
     // Windows' own decoders (Media Foundation) through Rune first; ffmpeg, then the shell, for
