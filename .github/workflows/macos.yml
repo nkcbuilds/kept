@@ -24,6 +24,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep the build even when a test fails, so the next push doesn't start from nothing.
+          cache-on-failure: true
 
       - name: Build
         run: cargo build --release --features snap
@@ -57,6 +60,18 @@ jobs:
           sleep 4
           kill %1 || true
           cat serve.log
+
+      - name: Plugins
+        continue-on-error: true
+        run: |
+          ./target/release/kept serve > plugins.log 2>&1 &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:47821/api/ping >/dev/null && break; sleep 0.5; done
+          curl -sf "http://127.0.0.1:47821/api/items?limit=4" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["items"]))' > "$RUNNER_TEMP/items.json"
+          (cd plugins/copy-markdown && osascript -l JavaScript main.js < "$RUNNER_TEMP/items.json")
+          pbpaste | head -8
+          (cd plugins/contact-sheet && KEPT_API=http://127.0.0.1:47821/api osascript -l JavaScript main.js < "$RUNNER_TEMP/items.json")
+          curl -sf "http://127.0.0.1:47821/api/items?limit=1" | head -c 400; echo
+          kill %1 || true
 
       - name: Snapshot every scene
         run: |

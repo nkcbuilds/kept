@@ -3,6 +3,10 @@
   "description": "Copies the selected items' original files into a folder you pick, named after the items.",
   "run": "powershell",
   "args": ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "main.ps1"],
+  "mac": {
+    "run": "osascript",
+    "args": ["-l", "JavaScript", "main.js"]
+  },
   "for": "items",
   "toast": true
 }

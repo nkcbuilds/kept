@@ -13,8 +13,11 @@
 //! A plugin changes the library through the local API. With `"toast": true` the last line it
 //! prints is shown in the window.
 //!
-//! Plugins live in `plugins\` beside `kept.exe` (the ones Kept ships) and in
-//! `%APPDATA%\Kept\plugins` (your own).
+//! On a Mac, a `"mac": { "run": "osascript", "args": ["-l", "JavaScript", "main.js"] }` entry
+//! takes the place of `run` and `args`; a plugin with only a PowerShell version isn't listed.
+//!
+//! Plugins live in `plugins\` beside `kept.exe` (the ones Kept ships; in `Kept.app/Contents/
+//! Resources/plugins` on a Mac) and in Kept's settings folder under `plugins` (your own).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -51,6 +54,9 @@ pub fn dirs() -> Vec<PathBuf> {
     if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("plugins"))) {
         v.push(exe);
     }
+    if let Some(app) = crate::install::app_bundle() {
+        v.push(app.join("Contents").join("Resources").join("plugins"));
+    }
     // A development build runs from target\…; use the repository's plugins too.
     if cfg!(debug_assertions) {
         v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins"));
@@ -76,13 +82,18 @@ pub fn list() -> Vec<Plugin> {
             let Some(m) = std::fs::read(dir.join("plugin.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
                 continue;
             };
-            let Some(run) = m["run"].as_str().filter(|r| !r.trim().is_empty()) else { continue };
+            // The Mac's own way to run it, when the plugin has one.
+            let m_run = if crate::os::MAC && m["mac"].is_object() { &m["mac"] } else { &m };
+            let Some(run) = m_run["run"].as_str().filter(|r| !r.trim().is_empty()) else { continue };
+            if crate::os::MAC && run.eq_ignore_ascii_case("powershell") {
+                continue;
+            }
             out.push(Plugin {
                 id: id.clone(),
                 name: m["name"].as_str().unwrap_or(&id).to_string(),
                 description: m["description"].as_str().unwrap_or("").to_string(),
                 run: run.to_string(),
-                args: m["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect(),
+                args: m_run["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect(),
                 scope: if m["for"].as_str() == Some("library") { Scope::Library } else { Scope::Items },
                 toast: m["toast"].as_bool().unwrap_or(true),
                 dir,

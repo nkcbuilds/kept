@@ -28,6 +28,8 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Kept.icns"
 rm -rf "$work"
 cp README.md LICENSE "$app/Contents/Resources/"
+# The built-in plugins (each has a macOS version run with osascript).
+cp -R plugins "$app/Contents/Resources/plugins"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -62,11 +62,14 @@ impl Provider {
 
     pub fn blurb(self) -> &'static str {
         match self {
+            Provider::ClaudeCode if crate::os::MAC => "The Claude Code app on this Mac, signed in with your Claude account. No key needed.",
             Provider::ClaudeCode => "The Claude Code app on this PC, signed in with your Claude account. No key needed.",
+            Provider::Codex if crate::os::MAC => "The Codex CLI on this Mac, signed in with your ChatGPT account. No key needed.",
             Provider::Codex => "The Codex CLI on this PC, signed in with your ChatGPT account. No key needed.",
             Provider::Anthropic => "Claude through your own Anthropic API key. Billed to your Anthropic account.",
             Provider::OpenAi => "GPT through your own OpenAI API key. Billed to your OpenAI account.",
             Provider::Gemini => "Gemini through your own Google AI Studio key.",
+            Provider::Local if crate::os::MAC => "A vision model running on this Mac in Ollama or LM Studio. Nothing leaves the Mac.",
             Provider::Local => "A vision model running on this PC in Ollama or LM Studio. Nothing leaves the PC.",
         }
     }

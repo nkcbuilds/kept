@@ -3,6 +3,10 @@
   "description": "Lays the selected images out on one sheet and adds it to the library.",
   "run": "powershell",
   "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "main.ps1"],
+  "mac": {
+    "run": "osascript",
+    "args": ["-l", "JavaScript", "main.js"]
+  },
   "for": "items",
   "toast": true
 }

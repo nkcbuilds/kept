@@ -1590,7 +1590,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .w_full()
                 .gap(14.0)
                 .child(labeled("Current library", code_block("lib-path", path.clone())))
-                .child(text(format!("\u{201c}{name}\u{201d} keeps originals in files\\, previews in thumbs\\, one small file per item in items\\ (safe to sync with Dropbox or OneDrive) and its collections in library.json. Agents can read them directly.")).font(th::SMALL).color(th::muted()).wrap())
+                .child(text(format!("\u{201c}{name}\u{201d} keeps originals in files{sep}, previews in thumbs{sep}, one small file per item in items{sep} (safe to sync with Dropbox or {cloud}) and its collections in library.json. Agents can read them directly.", sep = std::path::MAIN_SEPARATOR, cloud = if crate::os::MAC { "iCloud Drive" } else { "OneDrive" })).font(th::SMALL).color(th::muted()).wrap())
                 .child(
                     row()
                         .gap(8.0)
@@ -2312,13 +2312,13 @@ fn about_tab(s: &State) -> El {
             } else if dev_build {
                 format!("This is a development build, running from {}. It doesn't update itself; the installed Kept does.", std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string())).unwrap_or_default())
             } else {
-                "Kept isn't installed on this PC yet. Install it to add it to the Start menu and Settings › Apps, and to get updates.".to_string()
+                if crate::os::MAC { "Move Kept.app into Applications and open it from there to get updates.".to_string() } else { "Kept isn't installed on this PC yet. Install it to add it to the Start menu and Settings › Apps, and to get updates.".to_string() }
             })
             .font(th::SMALL.lh(18.0))
             .color(th::muted())
             .wrap(),
         )
-        .children((!installed_here && !dev_build).then(|| {
+        .children((!installed_here && !dev_build && !crate::os::MAC).then(|| {
             row().child(button("install", "Install Kept", true, |s: &mut State, tx: &mut Tx| {
                 let r = crate::install::install();
                 match r {
