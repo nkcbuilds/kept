@@ -177,6 +177,7 @@ fn extra_bin_dirs() -> Vec<PathBuf> {
 /// Put the usual program folders on PATH, so the tools and AI command lines Kept starts (and
 /// what they start, such as `node`) are found however Kept was opened. Call it first thing in
 /// `main`, before any thread starts.
+#[allow(unsafe_code)]
 pub fn fix_path() {
     #[cfg(not(windows))]
     {

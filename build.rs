@@ -51,14 +51,22 @@ fn mac_helper() {
         Err(_) => "arm64",
     }
     .to_string();
-    let built = std::process::Command::new("swiftc")
-        .args(["-O", "-target", &format!("{arch}-apple-macos12.0"), "-o"])
-        .arg(&out)
-        .arg(&src)
-        .status()
-        .is_ok_and(|s| s.success());
+    let result = std::process::Command::new("swiftc").args(["-O", "-target", &format!("{arch}-apple-macos12.0"), "-o"]).arg(&out).arg(&src).output();
+    let built = match &result {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            for line in String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.trim().is_empty()).take(40) {
+                println!("cargo:warning=swiftc: {line}");
+            }
+            false
+        }
+        Err(e) => {
+            println!("cargo:warning=swiftc: {e}");
+            false
+        }
+    };
     if !built {
-        println!("cargo:warning=couldn't compile macos/kept-helper.swift (no swiftc?): thumbnails, OCR and clipboard pictures will be missing");
+        println!("cargo:warning=couldn't compile macos/kept-helper.swift: thumbnails, OCR and clipboard pictures will be missing");
         std::fs::write(&out, b"").unwrap();
     }
 }

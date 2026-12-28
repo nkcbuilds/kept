@@ -64,14 +64,10 @@ fn is_cargo_output(dir: &Path) -> bool {
 }
 
 /// The version of Kept installed for this account, from its entry in Settings › Apps.
+#[cfg(windows)]
 pub fn installed_version() -> Option<String> {
-    #[cfg(windows)]
-    {
-        let key = windows_registry::CURRENT_USER.open(UNINSTALL_KEY).ok()?;
-        key.get_string("DisplayVersion").ok().filter(|v| !v.is_empty())
-    }
-    #[cfg(not(windows))]
-    None
+    let key = windows_registry::CURRENT_USER.open(UNINSTALL_KEY).ok()?;
+    key.get_string("DisplayVersion").ok().filter(|v| !v.is_empty())
 }
 
 /// Copy `src` (a file or folder) to `dst`, replacing what's there.
@@ -212,6 +208,7 @@ fn unblock(file: &Path) {
 
 /// Whether this exe is the downloaded installer (`Kept-Setup.exe`, or a renamed copy such as
 /// `Kept-Setup (1).exe`) rather than Kept itself.
+#[cfg(windows)]
 pub fn is_setup_exe() -> bool {
     std::env::current_exe()
         .ok()
@@ -235,6 +232,7 @@ fn shortcut(link: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// Whether the installed Kept is running (Windows won't let a running exe be opened for writing).
+#[cfg(windows)]
 pub fn installed_is_running() -> bool {
     let exe = install_dir().join("kept.exe");
     exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err()

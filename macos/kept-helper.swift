@@ -64,18 +64,23 @@ func decode(_ path: String, _ maxSide: Int) {
     emit(image, w > 0 ? w : image.width, h > 0 ? h : image.height)
 }
 
+/// What Quick Look's completion handler (on another queue) hands back; the semaphore orders it.
+final class Made: @unchecked Sendable {
+    var image: CGImage?
+}
+
 func thumb(_ path: String, _ size: Int) {
     let request = QLThumbnailGenerator.Request(
         fileAt: URL(fileURLWithPath: path), size: CGSize(width: size, height: size), scale: 1,
         representationTypes: .thumbnail)
     let done = DispatchSemaphore(value: 0)
-    var made: CGImage?
+    let made = Made()
     QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-        made = rep?.cgImage
+        made.image = rep?.cgImage
         done.signal()
     }
     if done.wait(timeout: .now() + 20) == .timedOut { fail("Quick Look took too long") }
-    guard let image = made else { fail("no thumbnail") }
+    guard let image = made.image else { fail("no thumbnail") }
     emit(image, 0, 0)
 }
 
@@ -122,7 +127,10 @@ func clipImage() {
 }
 
 let args = CommandLine.arguments
-func arg(_ i: Int) -> String { i < args.count ? args[i] : fail("missing argument \(i)") }
+func arg(_ i: Int) -> String {
+    if i >= args.count { fail("missing argument \(i)") }
+    return args[i]
+}
 switch args.count > 1 ? args[1] : "" {
 case "decode": decode(arg(2), Int(arg(3)) ?? 0)
 case "thumb": thumb(arg(2), Int(arg(3)) ?? 512)
