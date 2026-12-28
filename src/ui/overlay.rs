@@ -398,7 +398,8 @@ fn quick_look(s: &State, cx: &mut Cx<State>) -> El {
                         .key("ql-bar")
                         .w_full()
                         .h(th::TITLEBAR_H)
-                        .pl(18.0)
+                        // Clear of the macOS traffic lights (0 elsewhere).
+                        .pl(18.0 + cx.chrome_insets().leading)
                         .pr(18.0 + cx.chrome_insets().trailing)
                         .gap(10.0)
                         .items_center()
