@@ -118,6 +118,7 @@ jobs:
           name: macos-shots
           path: |
             shots/
+            ci-library/thumbs/
             serve.log
             window.log
           if-no-files-found: ignore
