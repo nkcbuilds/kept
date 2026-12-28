@@ -1690,8 +1690,17 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .w_full()
                 .gap(14.0)
                 .child(text("The Kept extension saves from Edge, Firefox, Opera, Chrome and Brave straight into this library. Right-click anything to save the real file under it (the full image, or the best video), point and click to save any part of a page, hover and press Save, drag onto a folder, pick all the images and videos on a page, or capture an area or the full page.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
-                .child(section_label("Edge, Opera, Chrome and Brave"))
-                .child(text("1. Open edge://extensions (opera://extensions in Opera, chrome://extensions in Chrome).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:").font(th::BODY.lh(21.0)).color(th::muted()).wrap())
+                .child(section_label(if crate::os::MAC { "Chrome, Edge, Brave, Arc and Opera" } else { "Edge, Opera, Chrome and Brave" }))
+                .child(
+                    text(if crate::os::MAC {
+                        "1. Open chrome://extensions (edge://extensions in Edge, brave://extensions in Brave).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d}, press \u{21e7}\u{2318}G in the folder picker and paste this folder:"
+                    } else {
+                        "1. Open edge://extensions (opera://extensions in Opera, chrome://extensions in Chrome).\n2. Turn on Developer mode.\n3. Choose \u{201c}Load unpacked\u{201d} and pick this folder:"
+                    })
+                    .font(th::BODY.lh(21.0))
+                    .color(th::muted())
+                    .wrap(),
+                )
                 .child(code_block("ext-path", dir.to_string_lossy().to_string()))
                 .child(row().child(button("ext-open", "Open extension folder", true, move |_: &mut State, tx: &mut Tx| {
                     let _ = tx.open_path(&d2);

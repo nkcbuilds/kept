@@ -52,12 +52,21 @@ jobs:
       - name: Sample library
         run: |
           python3 .github/macos/fixtures.py "$RUNNER_TEMP/pics"
+          # A HEIC and a PDF (made by macOS itself) and a short video, for ImageIO, PDFKit and
+          # AVFoundation.
+          sips -s format heic "$RUNNER_TEMP/pics/sample-01.png" --out "$RUNNER_TEMP/pics/photo.heic" >/dev/null
+          sips -s format pdf "$RUNNER_TEMP/pics/sample-02.png" --out "$RUNNER_TEMP/pics/document.pdf" >/dev/null
+          if command -v ffmpeg >/dev/null || brew install --quiet ffmpeg >/dev/null 2>&1; then
+            ffmpeg -loglevel error -f lavfi -i testsrc2=duration=6:size=960x540:rate=30 -pix_fmt yuv420p -c:v libx264 "$RUNNER_TEMP/pics/clip.mp4"
+          fi
           ./target/release/kept serve > serve.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:47821/api/ping >/dev/null && break; sleep 0.5; done
-          paths=$(ls "$RUNNER_TEMP"/pics/*.png | python3 -c 'import json,sys; print(json.dumps({"paths": sys.stdin.read().split()}))')
+          paths=$(ls "$RUNNER_TEMP"/pics/* | python3 -c 'import json,sys; print(json.dumps({"paths": sys.stdin.read().split()}))')
           curl -sf -X POST -H 'Content-Type: application/json' -d "$paths" http://127.0.0.1:47821/api/import | head -c 300; echo
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"kind":"note","text":"A note saved on a Mac"}' http://127.0.0.1:47821/api/save >/dev/null
-          sleep 4
+          # Previews, the video's filmstrip and the text in pictures take a moment.
+          sleep 25
+          curl -sf "http://127.0.0.1:47821/api/items?limit=40" | python3 -c 'import json,sys; [print(i["name"], i["ext"], i["width"], i["height"], i.get("duration"), i.get("pages"), bool(i.get("thumbnail"))) for i in json.load(sys.stdin)["items"]]'
           kill %1 || true
           cat serve.log
 
