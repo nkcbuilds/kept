@@ -27,6 +27,9 @@ jobs:
         with:
           # Keep the build even when a test fails, so the next push doesn't start from nothing.
           cache-on-failure: true
+          # Rune is a git dependency; without this its crates are dropped from the cache and every
+          # run builds them again.
+          cache-all-crates: true
 
       - name: Build
         run: cargo build --release --features snap
@@ -88,7 +91,7 @@ jobs:
           scenes=$(awk '/scenes: &\[/{on=1} on && /^\s*\],?$/{exit} on' src/ui/mod.rs | grep -oE '^\s*\("[a-z0-9-]+",' | grep -oE '[a-z0-9-]+')
           failed=""
           for s in $scenes; do
-            if ! ./target/release/kept --snap "shots/$s.png" --scene "$s" --size 1400x900 --scale 2 > "shots/$s.log" 2>&1; then
+            if ! ./target/release/kept --snap "shots/$s.png" --scene "$s" --settle --size 1400x900 --scale 2 > "shots/$s.log" 2>&1; then
               failed="$failed $s"
             fi
           done
