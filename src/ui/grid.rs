@@ -14,6 +14,9 @@ use super::{Layout, State, actions};
 use crate::filter::View;
 use crate::model::Kind;
 
+/// The empty library's hint, with this platform's paste shortcut.
+static PASTE_HINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::os::keys("Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension."));
+
 pub struct Cell {
     pub id: String,
     pub w: f32,
@@ -893,11 +896,11 @@ fn empty_state(s: &State) -> El {
         View::Duplicates => ("No duplicates", "Every file in this library is here only once.", &ic::DUPLICATE, false),
         View::Similar(_) => ("Nothing looks like this", "No other picture in the library is close to this one.", &ic::SIMILAR, false),
         View::Tag(_) => ("Nothing has this tag", "Items you tag with it show up here.", &ic::TAG, false),
-        _ if library_empty => ("Start your library", "Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension.", &ic::UPLOAD, true),
+        _ if library_empty => ("Start your library", PASTE_HINT.as_str(), &ic::UPLOAD, true),
         View::Uncategorized => ("Inbox zero", "Everything is in a collection. New finds that aren't filed yet land here.", &ic::INBOX, false),
         View::Untagged => ("Everything is tagged", "Items without a tag show up here.", &ic::TAG, false),
         View::Recent => ("Nothing new this week", "Items you add show up here for seven days.", &ic::CLOCK, true),
-        _ => ("Start your library", "Drop images, videos or folders here, paste with Ctrl+V, or save from the browser extension.", &ic::UPLOAD, true),
+        _ => ("Start your library", PASTE_HINT.as_str(), &ic::UPLOAD, true),
     };
     let tint = if s.view == View::Likes { th::like() } else { th::text() };
     col()

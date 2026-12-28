@@ -436,7 +436,7 @@ pub fn trash_selected(s: &mut State, tx: &mut Tx) {
     s.store.edit(|lib| lib.trash(&ids));
     close_quick(s);
     s.load_inspector();
-    s.toast(format!("Moved {n} item{} to the trash · Ctrl+Z to undo", if n == 1 { "" } else { "s" }), tx);
+    s.toast(format!("Moved {n} item{} to the trash · {} to undo", if n == 1 { "" } else { "s" }, crate::os::keys("Ctrl+Z")), tx);
 }
 
 pub fn undo_trash(s: &mut State, tx: &mut Tx) {
@@ -554,7 +554,9 @@ fn to_png(path: &std::path::Path) -> Option<Vec<u8>> {
     let img = crate::wicimage::decode(crate::wicimage::Source::Bytes(&bytes), 4096)
         .map(|d| d.img)
         .or_else(|| image::load_from_memory(&bytes).ok())?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let img = image::load_from_memory(&bytes).ok().or_else(|| crate::macos::decode(path, 4096).map(|(i, _)| i))?;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let img = image::load_from_memory(&bytes).ok()?;
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
@@ -644,7 +646,7 @@ pub fn item_menu(s: &mut State, p: PointerPress, tx: &mut Tx) {
     }
     let mut menu = PopupMenu::new().item(PopupItem::new("quick", "Quick Look")).item(PopupItem::new("open", if has_file { "Open" } else { "Open link" }));
     if has_file {
-        menu = menu.item(PopupItem::new("reveal", "Show in Explorer"));
+        menu = menu.item(PopupItem::new("reveal", format!("Show in {}", crate::os::file_manager())));
     }
     menu = menu.separator().item(PopupItem::new("copy", if n > 1 { "Copy files" } else { "Copy" }));
     if has_file {
@@ -1215,7 +1217,7 @@ pub fn capture_screen(s: &mut State, tx: &mut Tx) {
     if std::env::var_os("KEPT_DEBUG").is_some() {
         eprintln!("kept: capture the screen");
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         // Let a menu or the window get out of the way first; capture, encode PNG and store off
         // the UI thread.
@@ -1225,7 +1227,7 @@ pub fn capture_screen(s: &mut State, tx: &mut Tx) {
         let _ = tx;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(350));
-            let saved = crate::wincapture::capture_screen()
+            let saved = crate::capture::capture_screen()
                 .and_then(encode_rgba_png)
                 .and_then(|png| save_png_bytes_bg(&store, png, "Screenshot", opts));
             h.update(move |s: &mut State, tx| match saved {
@@ -1237,19 +1239,20 @@ pub fn capture_screen(s: &mut State, tx: &mut Tx) {
             });
         });
     }
-    #[cfg(not(windows))]
-    s.toast("Screen capture needs Windows", tx);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    s.toast("Screen capture needs Windows or macOS", tx);
 }
 
-/// Windows' snipping overlay; whatever is snipped in the next two minutes is saved.
+/// The system's own area capture (Windows' snipping overlay, macOS's selection); whatever is
+/// captured in the next two minutes is saved.
 pub fn capture_area(s: &mut State, tx: &mut Tx) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let Some(h) = s.handle.clone() else { return };
         let store = s.store.clone();
         let opts = s.add_opts("capture");
-        let before = crate::wincapture::clipboard_sequence();
-        if !crate::wincapture::start_area_snip() {
+        let before = crate::capture::clipboard_sequence();
+        if !crate::capture::start_area_snip() {
             s.toast("Couldn't open the snipping overlay", tx);
             return;
         }
@@ -1257,12 +1260,12 @@ pub fn capture_area(s: &mut State, tx: &mut Tx) {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
             while std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                if crate::wincapture::clipboard_sequence() != before {
+                if crate::capture::clipboard_sequence() != before {
                     // Give the snipping tool a moment to finish writing every format.
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    let png = crate::wincapture::clipboard_pic().and_then(|pic| match pic {
-                        crate::wincapture::ClipboardPic::Png(b) => Some(b),
-                        crate::wincapture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
+                    let png = crate::capture::clipboard_pic().and_then(|pic| match pic {
+                        crate::capture::ClipboardPic::Png(b) => Some(b),
+                        crate::capture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
                     });
                     if let Some(png) = png
                         && let Some(id) = save_png_bytes_bg(&store, png, "Capture", opts.clone())
@@ -1277,20 +1280,20 @@ pub fn capture_area(s: &mut State, tx: &mut Tx) {
             }
         });
     }
-    #[cfg(not(windows))]
-    s.toast("Area capture needs Windows", tx);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    s.toast("Area capture needs Windows or macOS", tx);
 }
 
 pub fn save_clipboard(s: &mut State, tx: &mut Tx) {
-    #[cfg(windows)]
-    if let Some(pic) = crate::wincapture::clipboard_pic() {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(pic) = crate::capture::clipboard_pic() {
         let Some(h) = s.handle.clone() else { return };
         let store = s.store.clone();
         let opts = s.add_opts("paste");
         std::thread::spawn(move || {
             let png = match pic {
-                crate::wincapture::ClipboardPic::Png(b) => Some(b),
-                crate::wincapture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
+                crate::capture::ClipboardPic::Png(b) => Some(b),
+                crate::capture::ClipboardPic::Rgba(img) => encode_rgba_png(img),
             };
             if let Some(png) = png
                 && let Some(id) = save_png_bytes_bg(&store, png, "Clipboard image", opts)
@@ -1615,7 +1618,7 @@ pub fn ai_save_key(s: &mut State, tx: &mut Tx) {
     match crate::secret::set(&crate::ai::key_name(p), &key) {
         Ok(()) => {
             s.ai.key = TextEdit::default();
-            s.toast(format!("Saved your {} key in Windows Credential Manager", p.name()), tx);
+            s.toast(format!("Saved your {} key in {}", p.name(), crate::os::key_store()), tx);
             ai_check(s);
         }
         Err(e) => s.toast(format!("Couldn't save the key: {e}"), tx),

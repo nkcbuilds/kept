@@ -1,5 +1,5 @@
-//! API keys, kept in Windows Credential Manager (under "Kept: …") rather than in
-//! settings.json, so they never land in a synced folder or a backup in plain text.
+//! API keys, kept in Windows Credential Manager or the macOS Keychain (under "Kept: …") rather
+//! than in settings.json, so they never land in a synced folder or a backup in plain text.
 
 #[cfg(windows)]
 mod imp {
@@ -62,15 +62,25 @@ mod imp {
     }
 }
 
+/// The Keychain on a Mac (generic passwords), through Rune's credential store.
 #[cfg(not(windows))]
 mod imp {
-    pub fn get(_: &str) -> Option<String> {
-        None
+    use rune::credentials::Credentials;
+
+    fn service(name: &str) -> String {
+        format!("Kept: {name}")
     }
-    pub fn set(_: &str, _: &str) -> Result<(), String> {
-        Err("Saving keys needs Windows".into())
+
+    pub fn get(name: &str) -> Option<String> {
+        let found = Credentials::system().read(&service(name)).ok()??;
+        String::from_utf8(found.secret().to_vec()).ok().filter(|s| !s.is_empty())
     }
-    pub fn remove(_: &str) {}
+    pub fn set(name: &str, value: &str) -> Result<(), String> {
+        Credentials::system().write(&service(name), "Kept", value.as_bytes()).map_err(|e| e.to_string())
+    }
+    pub fn remove(name: &str) {
+        let _ = Credentials::system().delete(&service(name));
+    }
 }
 
 pub use imp::{get, remove, set};

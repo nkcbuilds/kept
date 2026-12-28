@@ -1,7 +1,7 @@
 //! The media worker: builds thumbnails and previews, reads dimensions and extracts colour
 //! palettes and hashes off the UI thread. Video goes through Windows' own decoders (with `ffmpeg`
 //! as a fallback when it is on PATH); PSD, RAW, PDF, zip-based design files and audio have
-//! readers here; anything else gets the thumbnail Explorer would show.
+//! readers here; anything else gets the thumbnail Explorer (or Quick Look, on a Mac) would show.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +29,6 @@ fn publish(store: &Store) {
 pub fn start(store: &Store) {
     let epoch = store.bump_generation();
     crate::ai::watch(store);
-    #[cfg(windows)]
     start_ocr(store, epoch);
     let (tx, rx) = mpsc::channel::<String>();
     store.set_media_queue(tx);
@@ -354,13 +353,16 @@ const WIC_FIRST: [&str; 14] = ["jpg", "jpeg", "jpe", "jfif", "png", "bmp", "webp
 fn open_picture(path: &Path, ext: &str, min_side: u32) -> Option<(DynamicImage, (u32, u32))> {
     #[cfg(windows)]
     let wic = || crate::wicimage::decode(crate::wicimage::Source::File(path), min_side).map(|d| (d.img, d.full));
-    #[cfg(not(windows))]
+    // ImageIO, for what Kept's readers don't know (HEIC, AVIF, RAW…).
+    #[cfg(target_os = "macos")]
+    let wic = || crate::macos::decode(path, min_side);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let wic = || None;
     let own = || open_image(path).map(|i| {
         let dims = i.dimensions();
         (i, dims)
     });
-    if WIC_FIRST.contains(&ext) { wic().or_else(own) } else { own().or_else(wic) }
+    if cfg!(windows) && WIC_FIRST.contains(&ext) { wic().or_else(own) } else { own().or_else(wic) }
 }
 
 /// Shrink `img` so its longest side is at most `max`, using WIC's SIMD Fant scaler on Windows.
@@ -463,8 +465,7 @@ fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
             }
         }
         "pdf" | "ai" => {
-            #[cfg(windows)]
-            if let Some((img, pages)) = crate::winmedia::pdf_first_page(src, PREVIEW_MAX) {
+            if let Some((img, pages)) = pdf_first_page(src, PREVIEW_MAX) {
                 let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
                 r.pages = pages;
                 return r;
@@ -498,8 +499,7 @@ fn document_job(src: &Path, ext: &str, thumbs: &Path, id: &str) -> Result_ {
         }
         _ => {}
     }
-    #[cfg(windows)]
-    if let Some(img) = crate::winmedia::shell_thumbnail(src, PREVIEW_MAX) {
+    if let Some(img) = system_thumbnail(src, PREVIEW_MAX) {
         // Shell thumbnails of documents are a picture of the file, not its pixels: keep its
         // shape for the grid but don't claim it as the file's dimensions.
         let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
@@ -778,17 +778,65 @@ fn sheet_frames_ffmpeg(src: &Path, times: &[f64]) -> Option<Vec<image::RgbImage>
     Some(out)
 }
 
+/// The thumbnail the system would show for a file: Explorer's on Windows, Quick Look's on a Mac.
+fn system_thumbnail(src: &Path, size: u32) -> Option<image::RgbaImage> {
+    #[cfg(windows)]
+    return crate::winmedia::shell_thumbnail(src, size);
+    #[cfg(target_os = "macos")]
+    return crate::macos::quicklook_thumbnail(src, size);
+    #[allow(unreachable_code)]
+    {
+        let _ = (src, size);
+        None
+    }
+}
+
+/// A PDF's first page (`width` wide) and its number of pages, from the system's PDF renderer.
+fn pdf_first_page(src: &Path, width: u32) -> Option<(image::RgbaImage, u32)> {
+    #[cfg(windows)]
+    return crate::winmedia::pdf_first_page(src, width);
+    #[cfg(target_os = "macos")]
+    return crate::macos::pdf_first_page(src, width);
+    #[allow(unreachable_code)]
+    {
+        let _ = (src, width);
+        None
+    }
+}
+
+/// Whether the system can read text in pictures.
+fn ocr_available() -> bool {
+    #[cfg(windows)]
+    return crate::winocr::available();
+    #[cfg(target_os = "macos")]
+    return crate::macos::ocr::available();
+    #[allow(unreachable_code)]
+    false
+}
+
+fn ocr_read(img: &DynamicImage) -> Option<String> {
+    #[cfg(windows)]
+    return crate::winocr::recognize(img);
+    #[cfg(target_os = "macos")]
+    return crate::macos::ocr::recognize(img);
+    #[allow(unreachable_code)]
+    {
+        let _ = img;
+        None
+    }
+}
+
 /// Read the text in pictures that haven't been read yet, and make filmstrips for videos that
 /// have none, one at a time on a thread of its own (so imports never wait), newest first.
 /// Stops when the library changes.
-#[cfg(windows)]
 fn start_ocr(store: &Store, epoch: u64) {
     let store = store.clone();
     std::thread::Builder::new()
         .name("kept-ocr".into())
         .spawn(move || {
+            #[cfg(windows)]
             crate::winmedia::com();
-            let ocr = crate::winocr::available(); // false: no OCR language in this Windows profile
+            let ocr = ocr_available(); // false on Windows without an OCR language in the profile
             loop {
                 if store.generation() != epoch {
                     return;
@@ -844,7 +892,7 @@ fn start_ocr(store: &Store, epoch: u64) {
                     if store.generation() != epoch {
                         return;
                     }
-                    let text = image::open(&src).ok().and_then(|img| crate::winocr::recognize(&img)).unwrap_or_default();
+                    let text = image::open(&src).ok().and_then(|img| ocr_read(&img)).unwrap_or_default();
                     store.edit(|lib| {
                         if let Some(it) = lib.get_mut(&id) {
                             it.ocr = Some(text);
@@ -898,8 +946,7 @@ fn video_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
     if let Some(r) = video_ffmpeg(src, thumbs, id) {
         return r;
     }
-    #[cfg(windows)]
-    if let Some(img) = crate::winmedia::shell_thumbnail(src, THUMB_MAX) {
+    if let Some(img) = system_thumbnail(src, THUMB_MAX) {
         let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
         r.preview = None;
         return r;
@@ -989,8 +1036,7 @@ fn audio_job(src: &Path, thumbs: &Path, id: &str) -> Result_ {
     let too_big = std::fs::metadata(src).map(|m| m.len() > 80 << 20).unwrap_or(true);
     let clip = if too_big { None } else { rune::AudioClip::from_file(src).ok() };
     let Some(clip) = clip else {
-        #[cfg(windows)]
-        if let Some(img) = crate::winmedia::shell_thumbnail(src, THUMB_MAX) {
+        if let Some(img) = system_thumbnail(src, THUMB_MAX) {
             let mut r = picture_result(DynamicImage::ImageRgba8(img), thumbs, id, None);
             (r.width, r.height, r.preview) = (0, 0, None);
             return r;

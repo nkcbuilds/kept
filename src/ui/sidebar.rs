@@ -64,7 +64,7 @@ pub fn sidebar(s: &State, cx: &mut Cx<State>, counts: &Counts) -> El {
         .items_center()
         .justify_between()
         .window_drag()
-        .child(icon_btn("collapse-sidebar", &ic::SIDEBAR, "Hide sidebar (Ctrl+\\)", false, |s: &mut State, _| s.show_sidebar = false))
+        .child(icon_btn("collapse-sidebar", &ic::SIDEBAR, &crate::os::keys("Hide sidebar (Ctrl+\\)"), false, |s: &mut State, _| s.show_sidebar = false))
         .child(icon_btn("side-add", &ic::PLUS, "Add", false, |s: &mut State, tx: &mut Tx| actions::add_menu(s, "side-add", tx)));
 
     let tags_active = matches!(s.view, View::AllTags | View::Tag(_));
@@ -99,7 +99,7 @@ pub fn sidebar(s: &State, cx: &mut Cx<State>, counts: &Counts) -> El {
     list = list.child(header(
         "folder-head",
         "Collections",
-        mini_btn("add-folder", &ic::PLUS, "New collection (Ctrl+Shift+N)", |s: &mut State, _| actions::open_folder_editor(s, None, None)),
+        mini_btn("add-folder", &ic::PLUS, &crate::os::keys("New collection (Ctrl+Shift+N)"), |s: &mut State, _| actions::open_folder_editor(s, None, None)),
     ));
     // Depth-first, hiding what sits under a collapsed collection.
     let tree = lib.folder_tree();

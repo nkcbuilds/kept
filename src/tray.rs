@@ -1,6 +1,6 @@
-//! Kept in the notification area. Closing the window leaves Kept running there (no CPU while
-//! idle), so the browser extension and agents can still save; it can also start with Windows,
-//! hidden, so saving works from the moment you sign in.
+//! Kept in the notification area (the menu bar on a Mac). Closing the window leaves Kept running
+//! there (no CPU while idle), so the browser extension and agents can still save; it can also
+//! start when you sign in, hidden, so saving works from the moment you do.
 
 use std::sync::Mutex;
 
@@ -13,6 +13,16 @@ use crate::ui::State;
 pub const HIDDEN_FLAG: &str = "--hidden";
 
 const ICON: &[u8] = include_bytes!("../assets/tray.png");
+/// The menu bar wants a template: black on transparent, tinted by macOS, 18 pt.
+const MAC_ICON: &[u8] = include_bytes!("../assets/tray-macos.png");
+const MAC_ICON_2X: &[u8] = include_bytes!("../assets/tray-macos@2x.png");
+
+fn icon() -> Result<TrayIcon, rune::TrayError> {
+    if crate::os::MAC {
+        return Ok(TrayIcon::from_png(MAC_ICON)?.with_representation(TrayIcon::from_png(MAC_ICON_2X)?).point_size(18.0, 18.0).template(true));
+    }
+    TrayIcon::from_png(ICON)
+}
 
 /// The icon lives as long as the app; dropping it removes the icon.
 static TRAY: Mutex<Option<Tray>> = Mutex::new(None);
@@ -31,9 +41,11 @@ pub fn starts_with_windows() -> bool {
 pub fn set_starts_with_windows(on: bool) -> Result<bool, String> {
     match rune::login_item::set_enabled_with(on, &login_options()) {
         Ok(LoginItemStatus::Enabled) => Ok(true),
-        Ok(LoginItemStatus::RequiresApproval) if on => {
-            Err("Windows has Kept turned off in Task Manager › Startup apps. Turn it on there.".into())
-        }
+        Ok(LoginItemStatus::RequiresApproval) if on => Err(if crate::os::MAC {
+            "macOS needs your OK: turn Kept on in System Settings › General › Login Items.".into()
+        } else {
+            "Windows has Kept turned off in Task Manager › Startup apps. Turn it on there.".into()
+        }),
         Ok(_) => Ok(false),
         Err(e) => Err(e.to_string()),
     }
@@ -43,7 +55,7 @@ fn menu(login: bool) -> Vec<TrayItem> {
     vec![
         TrayItem::action("open", "Open Kept"),
         TrayItem::Separator,
-        TrayItem::check("login", "Start with Windows", login),
+        TrayItem::check("login", crate::os::start_at_login(), login),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Kept"),
     ]
@@ -58,7 +70,7 @@ fn with_tray(f: impl FnOnce(&Tray)) {
 /// Shows the icon. A click opens the window; the menu opens it, toggles starting with Windows,
 /// or quits.
 pub fn start(app: AppHandle<State>) {
-    let icon = match TrayIcon::from_png(ICON) {
+    let icon = match icon() {
         Ok(icon) => icon,
         Err(e) => {
             eprintln!("kept: tray icon: {e}");

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Kept's mark on Apple's app icon grid: an 824 px body centred on 1024, with the soft
+       shadow macOS icons sit on. Rendered to kept-macos.png for the Mac app's icon. -->
+  <defs>
+    <linearGradient id="km" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd23f"/>
+      <stop offset="1" stop-color="#ff9f0a"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.30"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#km)"/>
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#sheen)"/>
+  </g>
+  <g transform="translate(100 100) scale(12.875)" fill="#1b1b1b">
+    <path d="M15 12h12a3 3 0 0 1 3 3v37l-9-5.6-9 5.6V15a3 3 0 0 1 3-3Z"/>
+    <rect x="33" y="12" width="19" height="16" rx="3"/>
+    <rect x="33" y="31" width="19" height="21" rx="3"/>
+  </g>
+</svg>

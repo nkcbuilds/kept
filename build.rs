@@ -38,9 +38,37 @@ fn bundle() {
     std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("bundle.rs"), src).unwrap();
 }
 
+/// `kept-helper`, the Swift command line that reaches macOS's frameworks (ImageIO, Quick Look,
+/// PDFKit, Vision, the pasteboard) for Kept, compiled into `OUT_DIR` for Kept to carry. Without
+/// a Swift compiler the file is empty and Kept goes without those features.
+fn mac_helper() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("macos").join("kept-helper.swift");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("kept-helper");
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok(other) => other,
+        Err(_) => "arm64",
+    }
+    .to_string();
+    let built = std::process::Command::new("swiftc")
+        .args(["-O", "-target", &format!("{arch}-apple-macos12.0"), "-o"])
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !built {
+        println!("cargo:warning=couldn't compile macos/kept-helper.swift (no swiftc?): thumbnails, OCR and clipboard pictures will be missing");
+        std::fs::write(&out, b"").unwrap();
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/kept.ico");
     bundle();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        mac_helper();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

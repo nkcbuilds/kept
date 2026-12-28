@@ -1,6 +1,7 @@
 # Kept on Apple silicon. Nobody on the project has a Mac yet, so GitHub's Apple silicon runners
-# stand in for one: this builds Kept, runs the tests, fills a small sample library and saves a
-# picture of every snapshot scene plus one of the real window, as the "macos-shots" artifact.
+# stand in for one: this builds Kept, runs the tests, packs Kept.app (the "Kept-macos-arm64"
+# artifact), fills a small sample library and saves a picture of every snapshot scene plus one
+# of the real window and checks of the macOS helpers (the "macos-shots" artifact).
 # Runs on pushes to the macos branch, pull requests that touch Rust, and by hand.
 name: macOS
 
@@ -32,6 +33,19 @@ jobs:
         continue-on-error: true
         run: cargo test --release --features snap
 
+      - name: Pack Kept.app
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p dist
+          sh .github/macos/bundle.sh target/release/kept "$v" dist
+          ditto -c -k --keepParent dist/Kept.app "dist/Kept-$v-macos-arm64.zip"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kept-macos-arm64
+          path: dist/Kept-*-macos-arm64.zip
+
       - name: Sample library
         run: |
           python3 .github/macos/fixtures.py "$RUNNER_TEMP/pics"
@@ -60,7 +74,7 @@ jobs:
       - name: Open the real window
         continue-on-error: true
         run: |
-          ./target/release/kept > window.log 2>&1 &
+          dist/Kept.app/Contents/MacOS/kept > window.log 2>&1 &
           sleep 20
           screencapture -x shots/window.png || echo "screencapture failed"
           kill %1 || true

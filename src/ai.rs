@@ -284,15 +284,15 @@ fn run(mut c: Command, stdin: &[u8], limit: Duration) -> Result<(bool, String, S
 
 /// Where a CLI is: PATH (and Kept's tools folder), then where its installer puts it.
 pub fn find_cli(p: Provider) -> Option<PathBuf> {
+    let home = crate::os::home();
     let (name, spots): (&str, Vec<PathBuf>) = match p {
-        Provider::ClaudeCode => {
-            let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-            ("claude", vec![home.join(".local").join("bin").join("claude.exe")])
-        }
-        Provider::Codex => {
+        Provider::ClaudeCode => ("claude", vec![home.join(".local").join("bin").join(crate::os::exe("claude")), home.join(".claude").join("local").join("claude")]),
+        Provider::Codex if cfg!(windows) => {
             let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
             ("codex", vec![local.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")])
         }
+        // Homebrew and npm put it on PATH (os::fix_path adds their folders).
+        Provider::Codex => ("codex", Vec::new()),
         _ => return None,
     };
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
@@ -901,7 +901,7 @@ fn codex_models() -> Result<Vec<ModelInfo>, String> {
 }
 
 fn codex_cached_models() -> Option<Vec<ModelInfo>> {
-    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".codex")))?;
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| Some(crate::os::home().join(".codex")))?;
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("models_cache.json")).ok()?).ok()?;
     let mut models: Vec<&serde_json::Value> = v["models"].as_array()?.iter().filter(|m| m["visibility"] == "list").collect();
     models.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));

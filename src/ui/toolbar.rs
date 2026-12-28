@@ -59,7 +59,7 @@ pub fn toolbar(s: &State, cx: &mut Cx<State>, list: &[String], counts: &crate::f
 
     let mut left = row().key("tb-left").grow(1.0).min_w(0.0).h_full().gap(10.0).items_center().window_drag();
     if !s.show_sidebar {
-        left = left.child(super::widgets::icon_btn("show-sidebar", &ic::SIDEBAR, "Show sidebar (Ctrl+\\)", false, |s: &mut State, _| {
+        left = left.child(super::widgets::icon_btn("show-sidebar", &ic::SIDEBAR, &crate::os::keys("Show sidebar (Ctrl+\\)"), false, |s: &mut State, _| {
             s.show_sidebar = true
         }));
     }
@@ -102,7 +102,7 @@ pub fn toolbar(s: &State, cx: &mut Cx<State>, list: &[String], counts: &crate::f
     right = if s.search_open || !s.search.text.is_empty() {
         right.child(search_box(s))
     } else {
-        right.child(tool_btn("search-btn", &ic::SEARCH, "Search (Ctrl+F)", false, |s: &mut State, tx: &mut Tx| {
+        right.child(tool_btn("search-btn", &ic::SEARCH, &crate::os::keys("Search (Ctrl+F)"), false, |s: &mut State, tx: &mut Tx| {
             s.search_open = true;
             tx.focus("search-field", true);
         }))
@@ -221,7 +221,7 @@ pub fn float_controls(s: &State) -> El {
         .key("float-ctl")
         .pin(None, None, Some(18.0), Some(18.0))
         .gap(8.0)
-        .child(float_btn("fl-zoom", &ic::ZOOM, "Thumbnail size (Ctrl + wheel)", s.popover == Some(Popover::Zoom), |s: &mut State, _| {
+        .child(float_btn("fl-zoom", &ic::ZOOM, &crate::os::keys("Thumbnail size (Ctrl + wheel)"), s.popover == Some(Popover::Zoom), |s: &mut State, _| {
             s.popover = if s.popover == Some(Popover::Zoom) { None } else { Some(Popover::Zoom) };
         }))
         .child(float_btn(

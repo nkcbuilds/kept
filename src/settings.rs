@@ -103,12 +103,11 @@ pub fn config_dir() -> PathBuf {
     if let Ok(d) = std::env::var("KEPT_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
-    base.join("Kept")
+    crate::os::config_base()
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| ".".into())
+    crate::os::home()
 }
 
 pub fn default_library() -> PathBuf {

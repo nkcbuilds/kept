@@ -22,6 +22,7 @@ mod media;
 mod model;
 mod model3d;
 mod net;
+mod os;
 mod ops;
 mod plugins;
 mod psdread;
@@ -50,8 +51,17 @@ mod winocr;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winwindow;
+#[cfg(target_os = "macos")]
+mod macos;
+
+// The screen and the clipboard, for the capture shortcuts.
+#[cfg(target_os = "macos")]
+use macos::capture;
+#[cfg(windows)]
+use wincapture as capture;
 
 fn main() {
+    os::fix_path();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("mcp") => mcp::run(),
@@ -192,19 +202,19 @@ fn running_api() -> Option<String> {
 /// library, through the running app when there is one (so it shows up at once), otherwise
 /// straight into the library. Handy to bind to another hotkey tool.
 fn capture_cli(what: &str) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let img = match what {
-        "screen" => wincapture::capture_screen(),
-        "clipboard" => wincapture::clipboard_image(),
+        "screen" => capture::capture_screen(),
+        "clipboard" => capture::clipboard_image(),
         _ => {
             eprintln!("usage: kept capture screen|clipboard");
             std::process::exit(2);
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let img: Option<image::RgbaImage> = {
         let _ = what;
-        eprintln!("kept: capture needs Windows");
+        eprintln!("kept: capture needs Windows or macOS");
         std::process::exit(1);
     };
     let Some(img) = img else {

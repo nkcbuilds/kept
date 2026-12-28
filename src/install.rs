@@ -5,6 +5,10 @@
 //! the installed copy. A copy of kept.exe named `Kept-Setup.exe` does the same when it's opened. `kept uninstall` takes all of that away again; libraries are never
 //! touched. Updates come from the GitHub releases of the Kept repository: a release's
 //! `Kept-<version>-windows-x64.zip` replaces the installed files, and the next start runs it.
+//!
+//! On a Mac, Kept is `Kept.app`, installed by dragging it to Applications and removed by moving
+//! it to the Bin. Updates come from `Kept-<version>-macos-arm64.zip`, whose Kept.app takes the
+//! place of the running one.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,8 +31,17 @@ fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
-/// Whether this copy of Kept is the installed one.
+/// The Kept.app this copy runs from (macOS).
+pub fn app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+}
+
+/// Whether this copy of Kept is the installed one (on a Mac: any Kept.app).
 pub fn is_installed_copy() -> bool {
+    if cfg!(target_os = "macos") {
+        return app_bundle().is_some();
+    }
     let a = std::fs::canonicalize(exe_dir()).ok();
     let b = std::fs::canonicalize(install_dir()).ok();
     a.is_some() && a == b
@@ -77,6 +90,9 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Install from the folder this exe runs in (an unzipped release or a build).
 pub fn install() -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        return Err("On a Mac, drag Kept.app into your Applications folder.".into());
+    }
     let from = exe_dir();
     let to = install_dir();
     std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
@@ -160,20 +176,7 @@ pub fn firefox_extension_path() -> PathBuf {
 
 pub fn firefox_extension_dir() -> Result<PathBuf, String> {
     let dir = firefox_extension_path();
-    let files = extension_files(true)?;
-    let stamp = dir.join(".kept-version");
-    let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), files.iter().map(|(_, b)| b.len()).sum::<usize>());
-    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(version.as_str()) {
-        let _ = std::fs::remove_dir_all(&dir);
-        for (rel, bytes) in &files {
-            let dst = dir.join(rel);
-            if let Some(p) = dst.parent() {
-                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dst, bytes).map_err(|e| format!("couldn't write {rel}: {e}"))?;
-        }
-        let _ = std::fs::write(&stamp, version);
-    }
+    write_extension(&dir, true)?;
     Ok(dir)
 }
 
@@ -266,6 +269,9 @@ fn register_uninstall(exe: &Path) -> Result<(), String> {
 /// Remove the Start menu entry, the Apps entry, starting with Windows, and the installed files
 /// (after this process exits). Libraries and settings stay.
 pub fn uninstall() -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Err("On a Mac, move Kept.app to the Bin. Your libraries stay where they are.".into());
+    }
     let _ = std::fs::remove_file(start_menu_link());
     #[cfg(windows)]
     let _ = windows_registry::CURRENT_USER.remove_tree(UNINSTALL_KEY);
@@ -281,6 +287,43 @@ pub fn uninstall() -> Result<(), String> {
 /// Clear what an update left behind.
 pub fn cleanup_after_update() {
     let _ = std::fs::remove_file(exe_dir().join("kept.old.exe"));
+    // On a Mac, the folder the update was unpacked in, with the old Kept.app inside it.
+    if let Some(parent) = app_bundle().as_deref().and_then(Path::parent)
+        && let Ok(rd) = std::fs::read_dir(parent)
+    {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".Kept-update-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// The browser extension as a folder to load unpacked, outside Kept (Chrome's folder picker
+/// can't reach into an app bundle): `~/Library/Application Support/Kept/extension` on a Mac,
+/// written again whenever Kept changes.
+pub fn chromium_extension_dir() -> Result<PathBuf, String> {
+    let dir = crate::os::data_base().join("extension");
+    write_extension(&dir, false)?;
+    Ok(dir)
+}
+
+fn write_extension(dir: &Path, firefox: bool) -> Result<(), String> {
+    let files = extension_files(firefox)?;
+    let stamp = dir.join(".kept-version");
+    let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), files.iter().map(|(_, b)| b.len()).sum::<usize>());
+    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(version.as_str()) {
+        let _ = std::fs::remove_dir_all(dir);
+        for (rel, bytes) in &files {
+            let dst = dir.join(rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dst, bytes).map_err(|e| format!("couldn't write {rel}: {e}"))?;
+        }
+        let _ = std::fs::write(&stamp, version);
+    }
+    Ok(())
 }
 
 /// Run a cmd line a couple of seconds from now, in a hidden shell, once this process has
@@ -350,9 +393,12 @@ pub fn check() -> Result<Option<Release>, String> {
     if tag.is_empty() || !newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
+    // Kept-<version>-windows-x64.zip, or Kept-<version>-macos-arm64.zip on a Mac.
+    let platform = if cfg!(target_os = "macos") { "macos" } else { "windows" };
     let asset = v["assets"].as_array().into_iter().flatten().find_map(|a| {
-        let name = a["name"].as_str()?;
-        (name.ends_with(".zip") && name.to_ascii_lowercase().contains("windows")).then(|| a["browser_download_url"].as_str().map(str::to_string)).flatten()
+        let name = a["name"].as_str()?.to_ascii_lowercase();
+        let arch_ok = !cfg!(target_os = "macos") || name.contains(if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" });
+        (name.ends_with(".zip") && name.contains(platform) && arch_ok).then(|| a["browser_download_url"].as_str().map(str::to_string)).flatten()
     });
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
@@ -373,7 +419,7 @@ pub fn apply_with_progress(rel: &Release, progress: impl Fn(f32)) -> Result<(), 
     if is_dev_build() {
         return Err("Development builds don't update themselves. Install Kept to get updates.".into());
     }
-    let url = rel.asset.as_deref().ok_or("This release has no Windows download.")?;
+    let url = rel.asset.as_deref().ok_or(if cfg!(target_os = "macos") { "This release has no Mac download." } else { "This release has no Windows download." })?;
     let resp = ureq::get(url).set("User-Agent", "Kept-Updater").timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
     let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0);
     let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
@@ -394,6 +440,9 @@ pub fn apply_with_progress(rel: &Release, progress: impl Fn(f32)) -> Result<(), 
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    return apply_mac(&bytes, rel);
+    #[allow(unreachable_code)]
     let stage = std::env::temp_dir().join(format!("kept-update-{}", rel.version));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -432,15 +481,51 @@ pub fn apply_with_progress(rel: &Release, progress: impl Fn(f32)) -> Result<(), 
     Ok(())
 }
 
+/// A Mac update: the zip's Kept.app takes the running one's place (macOS lets a running app's
+/// bundle move; this process keeps running from the old one until it quits). The new one is
+/// unpacked beside the old so the swap is a rename, and `ditto` keeps its signature intact.
+#[cfg(target_os = "macos")]
+fn apply_mac(bytes: &[u8], rel: &Release) -> Result<(), String> {
+    let bundle = app_bundle().ok_or("Kept isn't running from Kept.app, so it can't update itself.")?;
+    let parent = bundle.parent().ok_or("Kept.app has no folder")?;
+    let stage = parent.join(format!(".Kept-update-{}", rel.version));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| format!("couldn't write next to {}: {e}", bundle.display()))?;
+    let zip = stage.join("update.zip");
+    std::fs::write(&zip, bytes).map_err(|e| e.to_string())?;
+    let unpacked = Command::new("ditto").args(["-x", "-k"]).arg(&zip).arg(&stage).status().is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(&zip);
+    let new = stage.join("Kept.app");
+    if !unpacked || !new.join("Contents").join("MacOS").join("kept").is_file() {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err("The download didn't contain Kept.app.".into());
+    }
+    let old = stage.join("Kept.old.app");
+    std::fs::rename(&bundle, &old).map_err(|e| format!("couldn't move the running Kept aside: {e}"))?;
+    if let Err(e) = std::fs::rename(&new, &bundle) {
+        let _ = std::fs::rename(&old, &bundle);
+        return Err(format!("couldn't put the new Kept in place: {e}"));
+    }
+    // The old Kept.app (still running) goes when the new one starts (cleanup_after_update).
+    Ok(())
+}
+
 /// Start the (new) Kept a moment after this one quits (a second Kept would only hand over
 /// to this one).
 pub fn relaunch() {
+    if let Some(bundle) = app_bundle() {
+        start_after_exit(&bundle);
+        return;
+    }
     // `kept.exe` in this folder, not the running file: after an update that one is kept.old.exe.
     start_after_exit(&exe_dir().join("kept.exe"));
 }
 
 /// Start the installed copy once this one has quit.
 pub fn relaunch_installed() {
+    if cfg!(target_os = "macos") {
+        return relaunch();
+    }
     start_after_exit(&install_dir().join("kept.exe"));
 }
 
@@ -448,6 +533,12 @@ pub fn relaunch_installed() {
 /// old one still running and steps aside for it.
 fn start_after_exit(exe: &Path) {
     let pid = std::process::id();
+    // A Mac: a shell waits for this process to end, then opens Kept.app (or the program).
+    if !cfg!(windows) {
+        let opener = if exe.extension().is_some_and(|e| e == "app") { "open \"$0\"" } else { "\"$0\" >/dev/null 2>&1 &" };
+        let _ = Command::new("/bin/sh").arg("-c").arg(format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; {opener}")).arg(exe).stdin(std::process::Stdio::null()).spawn();
+        return;
+    }
     let path = exe.display().to_string().replace('\'', "''");
     let script = format!("Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'");
     let mut c = Command::new("powershell");

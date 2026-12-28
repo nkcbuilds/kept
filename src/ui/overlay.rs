@@ -1475,6 +1475,13 @@ fn exe_dir() -> std::path::PathBuf {
 }
 
 pub fn extension_dir() -> std::path::PathBuf {
+    // A Mac app keeps the extension inside itself, where Chrome's picker can't reach: a copy goes
+    // in Application Support.
+    if crate::install::app_bundle().is_some()
+        && let Ok(d) = crate::install::chromium_extension_dir()
+    {
+        return d;
+    }
     let packaged = exe_dir().join("extension");
     if packaged.join("manifest.json").exists() {
         return packaged;
@@ -1633,8 +1640,8 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 .child(section_label("Background"))
                 .child(switch_row(
                     "set-tray",
-                    "Keep Kept in the tray when closed",
-                    "Closing the window leaves Kept in the notification area, so the browser extension and agents can still save. It uses no CPU while it waits.",
+                    &format!("Keep Kept in the {} when closed", crate::os::tray_word()),
+                    &format!("Closing the window leaves Kept in {}, so the browser extension and agents can still save. It uses no CPU while it waits.", crate::os::tray_place()),
                     s.settings.close_to_tray,
                     true,
                     |s: &mut State, _| {
@@ -1644,8 +1651,8 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 ))
                 .child(switch_row(
                     "set-login",
-                    "Start with Windows",
-                    "Kept starts in the tray when you sign in, without opening a window.",
+                    crate::os::start_at_login(),
+                    &format!("Kept starts in the {} when you sign in, without opening a window.", crate::os::tray_word()),
                     login,
                     s.login.is_some(),
                     move |s: &mut State, _| {
@@ -1665,7 +1672,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                     },
                 ));
             c.child(section_label("Shortcuts")).child(
-                text("Space  Quick Look  ·  Ctrl+F  Search  ·  F  Filters  ·  I  Inspector  ·  0–5  Rate  ·  T  Tag  ·  Delete  Trash  ·  Ctrl+Z  Undo trash  ·  Ctrl+V  Paste  ·  Ctrl+L  Add link  ·  Ctrl+N  New note  ·  Ctrl+Shift+N  New collection  ·  L  Like  ·  Ctrl+\\  Sidebar  ·  Ctrl+wheel  Thumbnail size")
+                text(crate::os::keys("Space  Quick Look  ·  Ctrl+F  Search  ·  F  Filters  ·  I  Inspector  ·  0–5  Rate  ·  T  Tag  ·  Delete  Trash  ·  Ctrl+Z  Undo trash  ·  Ctrl+V  Paste  ·  Ctrl+L  Add link  ·  Ctrl+N  New note  ·  Ctrl+Shift+N  New collection  ·  L  Like  ·  Ctrl+\\  Sidebar  ·  Ctrl+wheel  Thumbnail size"))
                     .font(th::SMALL.lh(19.0))
                     .color(th::muted())
                     .wrap(),
@@ -1700,7 +1707,7 @@ fn settings_dialog(s: &State, tab: u8) -> El {
                 })))
                 .child(text("Firefox keeps a temporary add-on until it closes. The copy from Firefox Add-ons stays and updates itself.").font(th::SMALL.lh(18.0)).color(th::faint()).wrap())
                 .child(section_label("In the browser"))
-                .child(text("Alt+Shift+K  Popup  \u{b7}  Alt+Shift+E  Pick an element  \u{b7}  Alt+Shift+S  Save page  \u{b7}  Alt+Shift+A  Capture area\nAlt+right-click  Save what's under the pointer  \u{b7}  Drag an image  Drop it on a folder\nChange shortcuts at edge://extensions/shortcuts, or in Firefox at about:addons \u{203a} \u{2699} \u{203a} Manage Extension Shortcuts")
+                .child(text(crate::os::keys("Alt+Shift+K  Popup  \u{b7}  Alt+Shift+E  Pick an element  \u{b7}  Alt+Shift+S  Save page  \u{b7}  Alt+Shift+A  Capture area\nAlt+right-click  Save what's under the pointer  \u{b7}  Drag an image  Drop it on a folder\nChange shortcuts at edge://extensions/shortcuts, or in Firefox at about:addons \u{203a} \u{2699} \u{203a} Manage Extension Shortcuts"))
                     .font(th::SMALL.lh(19.0))
                     .color(th::muted())
                     .wrap())
@@ -1951,7 +1958,7 @@ fn ai_tab(s: &State) -> El {
                 .items_center()
                 .child(icon(&ic::G_CHECK, 14.0).color(th::ok()))
                 .child(
-                    text(format!("Saved in Windows Credential Manager, ending in {}", k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()))
+                    text(format!("Saved in {}, ending in {}", crate::os::key_store(), k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()))
                         .font(th::SMALL)
                         .color(th::text())
                         .grow(1.0)
@@ -1974,7 +1981,7 @@ fn ai_tab(s: &State) -> El {
                     .child(
                         row()
                             .gap(4.0)
-                            .child(text("Kept keeps it in Windows Credential Manager, never in a file.").font(th::SMALL).color(th::faint()))
+                            .child(text(format!("Kept keeps it in {}, never in a file.", crate::os::key_store())).font(th::SMALL).color(th::faint()))
                             .child(text("Get a key").font(th::SMALL).color(th::accent()).cursor(Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
                                 let _ = tx.open_url(url);
                             })),
@@ -2139,7 +2146,7 @@ fn capture_tab(s: &State) -> El {
                 .items_center()
                 .child(
                     el().w(120.0)
-                        .child(text(k.split('+').map(|p| { let mut c = p.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default() }).collect::<Vec<_>>().join("+")).font(th::SMALL_M).color(if on { th::text() } else { th::faint() })),
+                        .child(text(crate::os::global_keys(k)).font(th::SMALL_M).color(if on { th::text() } else { th::faint() })),
                 )
                 .child(text(what).font(th::SMALL).color(th::muted())),
         );
@@ -2147,7 +2154,7 @@ fn capture_tab(s: &State) -> El {
     col()
         .w_full()
         .gap(14.0)
-        .child(text("Capture what's on screen straight into Kept, from any app, even while Kept sits in the tray. Captures go to the collection you have open.").font(th::BODY.lh(20.0)).color(th::text()).wrap())
+        .child(text(format!("Capture what's on screen straight into Kept, from any app, even while Kept sits in the {}. Captures go to the collection you have open.", crate::os::tray_word())).font(th::BODY.lh(20.0)).color(th::text()).wrap())
         .child(switch_row(
             "set-shortcuts",
             "System-wide shortcuts",
@@ -2175,7 +2182,7 @@ fn capture_tab(s: &State) -> El {
                     actions::capture_screen(s, tx)
                 })),
         )
-        .child(text("Area capture uses Windows' own snipping overlay; what you snip is saved as soon as you let go.").font(th::SMALL.lh(18.0)).color(th::faint()).wrap())
+        .child(text(if crate::os::MAC { "Area capture uses macOS's own selection, as \u{21e7}\u{2318}4 does; what you select is saved as soon as you let go." } else { "Area capture uses Windows' own snipping overlay; what you snip is saved as soon as you let go." }).font(th::SMALL.lh(18.0)).color(th::faint()).wrap())
 }
 
 fn plugins_tab(s: &State) -> El {
@@ -2298,7 +2305,10 @@ fn about_tab(s: &State) -> El {
         .child(section_label("Install"))
         .child(
             text(if installed_here {
-                format!("Kept is installed for this Windows account in {}. Remove it from Settings › Apps like any app; your libraries stay.", crate::install::install_dir().display())
+                match crate::install::app_bundle() {
+                    Some(app) => format!("Kept runs from {}. To remove it, move it to the Bin; your libraries stay.", app.display()),
+                    None => format!("Kept is installed for this Windows account in {}. Remove it from Settings › Apps like any app; your libraries stay.", crate::install::install_dir().display()),
+                }
             } else if dev_build {
                 format!("This is a development build, running from {}. It doesn't update itself; the installed Kept does.", std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string())).unwrap_or_default())
             } else {

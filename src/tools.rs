@@ -2,21 +2,44 @@
 //! (X, YouTube, Instagram, TikTok, Vimeo… play from streams): yt-dlp, with ffmpeg to join the
 //! separate video and audio streams, and deno, which yt-dlp needs to read YouTube.
 //!
-//! Kept uses copies already on the PC (its own tools folder, then PATH, then winget's), and
-//! downloads what's missing into `%LOCALAPPDATA%\Kept\tools` the first time a video needs it.
+//! Kept uses copies already on the computer (its own tools folder, then PATH, then winget's or
+//! Homebrew's), and downloads what's missing into its tools folder (`%LOCALAPPDATA%\Kept\tools`,
+//! or `~/Library/Application Support/Kept/tools` on a Mac) the first time a video needs it.
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const FFMPEG_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+#[cfg(windows)]
+mod urls {
+    pub const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    pub const FFMPEG: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+    pub const DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+}
+#[cfg(not(windows))]
+mod urls {
+    // yt-dlp's macOS build is universal (Apple silicon and Intel); ffmpeg is Martin Riedl's
+    // static Apple silicon build, the one ffmpeg.org links for macOS.
+    pub const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
+    pub const FFMPEG: &str = "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip";
+    pub const DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip";
+}
+use urls::{DENO as DENO_URL, FFMPEG as FFMPEG_URL, YTDLP as YTDLP_URL};
 
 /// Kept's own tools folder.
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Kept").join("tools")
+    crate::os::data_base().join("tools")
+}
+
+/// Let a downloaded program run (macOS and Linux keep the permission bits off).
+fn make_runnable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// No console window, and an empty input: Kept has no console, so a tool would otherwise get
@@ -39,12 +62,17 @@ fn runs(exe: &Path, arg: &str) -> bool {
     c.status().map(|s| s.success()).unwrap_or(false)
 }
 
-/// `name.exe` in Kept's tools folder, on PATH, or in winget's links or packages.
+/// `name` (`name.exe` on Windows) in Kept's tools folder, on PATH, or in winget's links or
+/// packages.
 pub fn find(name: &str) -> Option<PathBuf> {
-    let exe = format!("{name}.exe");
+    let exe = crate::os::exe(name);
     let own = dir().join(&exe);
     if own.is_file() {
         return Some(own);
+    }
+    if !cfg!(windows) {
+        // PATH has Homebrew and the other usual folders (os::fix_path).
+        return crate::os::which(name);
     }
     let mut c = Command::new("where");
     c.arg(&exe);
@@ -87,20 +115,29 @@ pub struct Tools {
 pub fn ensure(status: &dyn Fn(&str, f32)) -> Result<Tools, String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     // Always Kept's own yt-dlp, kept current: an old copy elsewhere breaks as sites change.
-    let ytdlp = dir().join("yt-dlp.exe");
+    let ytdlp = dir().join(crate::os::exe("yt-dlp"));
     if !(ytdlp.is_file() && runs(&ytdlp, "--version")) {
         fetch(YTDLP_URL, &ytdlp, &|f| status("Getting the video downloader", f))?;
+        make_runnable(&ytdlp);
     }
     let ffmpeg = match find("ffmpeg").filter(|p| runs(p, "-version")) {
         Some(p) => p,
         None => {
-            fetch_from_zip(FFMPEG_URL, "ffmpeg.exe", &dir().join("ffmpeg.exe"), &|f| status("Getting ffmpeg", f))?;
-            dir().join("ffmpeg.exe")
+            let to = dir().join(crate::os::exe("ffmpeg"));
+            fetch_from_zip(FFMPEG_URL, &crate::os::exe("ffmpeg"), &to, &|f| status("Getting ffmpeg", f))?;
+            make_runnable(&to);
+            to
         }
     };
     let deno = match find("deno").filter(|p| runs(p, "--version")) {
         Some(p) => Some(p),
-        None => fetch_from_zip(DENO_URL, "deno.exe", &dir().join("deno.exe"), &|f| status("Getting deno for YouTube", f)).ok().map(|_| dir().join("deno.exe")),
+        None => {
+            let to = dir().join(crate::os::exe("deno"));
+            fetch_from_zip(DENO_URL, &crate::os::exe("deno"), &to, &|f| status("Getting deno for YouTube", f)).ok().map(|_| {
+                make_runnable(&to);
+                to
+            })
+        }
     };
     // Kept's own yt-dlp keeps up with the sites (they change often): update once a day.
     if ytdlp.starts_with(dir()) {
