@@ -33,6 +33,9 @@ fn exe_dir() -> PathBuf {
 
 /// The Kept.app this copy runs from (macOS).
 pub fn app_bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
 }
