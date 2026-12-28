@@ -112,6 +112,19 @@ jobs:
           cp ~/Library/Logs/DiagnosticReports/kept*.ips shots/crash/ 2>/dev/null || true
           ls shots/crash
 
+      - name: Real window in a few scenes
+        continue-on-error: true
+        run: |
+          # The real Kept.app, started in a scene (Quick Look on the PDF, on the video, …), as
+          # someone would see it, with images loading the way they do on screen.
+          for s in ql-pdf video quicklook settings-extension; do
+            dist/Kept.app/Contents/MacOS/kept --scene "$s" > "shots/window-$s.log" 2>&1 &
+            sleep 12
+            screencapture -x "shots/window-$s.png" || true
+            kill %1 || true
+            sleep 2
+          done
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
