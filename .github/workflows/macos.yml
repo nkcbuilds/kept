@@ -1,0 +1,82 @@
+# Kept on Apple silicon. Nobody on the project has a Mac yet, so GitHub's Apple silicon runners
+# stand in for one: this builds Kept, runs the tests, fills a small sample library and saves a
+# picture of every snapshot scene plus one of the real window, as the "macos-shots" artifact.
+# Runs on pushes to the macos branch, pull requests that touch Rust, and by hand.
+name: macOS
+
+on:
+  push:
+    branches: [macos]
+  pull_request:
+    paths: ['src/**', 'Cargo.*', 'build.rs', '.github/workflows/macos.yml', '.github/macos/**']
+  workflow_dispatch:
+
+jobs:
+  apple-silicon:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      KEPT_DEV: '1'
+      KEPT_CONFIG_DIR: ${{ github.workspace }}/ci-config
+      KEPT_LIBRARY: ${{ github.workspace }}/ci-library
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --features snap
+
+      - name: Test
+        id: test
+        continue-on-error: true
+        run: cargo test --release --features snap
+
+      - name: Sample library
+        run: |
+          python3 .github/macos/fixtures.py "$RUNNER_TEMP/pics"
+          ./target/release/kept serve > serve.log 2>&1 &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:47821/api/ping >/dev/null && break; sleep 0.5; done
+          paths=$(ls "$RUNNER_TEMP"/pics/*.png | python3 -c 'import json,sys; print(json.dumps({"paths": sys.stdin.read().split()}))')
+          curl -sf -X POST -H 'Content-Type: application/json' -d "$paths" http://127.0.0.1:47821/api/import | head -c 300; echo
+          curl -sf -X POST -H 'Content-Type: application/json' -d '{"kind":"note","text":"A note saved on a Mac"}' http://127.0.0.1:47821/api/save >/dev/null
+          sleep 4
+          kill %1 || true
+          cat serve.log
+
+      - name: Snapshot every scene
+        run: |
+          mkdir -p shots
+          scenes=$(awk '/scenes: &\[/{on=1} on && /^\s*\],?$/{exit} on' src/ui/mod.rs | grep -oE '^\s*\("[a-z0-9-]+",' | grep -oE '[a-z0-9-]+')
+          failed=""
+          for s in $scenes; do
+            if ! ./target/release/kept --snap "shots/$s.png" --scene "$s" --size 1400x900 --scale 2 > "shots/$s.log" 2>&1; then
+              failed="$failed $s"
+            fi
+          done
+          ls shots | head -100
+          if [ -n "$failed" ]; then echo "::warning::scenes that failed:$failed"; fi
+
+      - name: Open the real window
+        continue-on-error: true
+        run: |
+          ./target/release/kept > window.log 2>&1 &
+          sleep 20
+          screencapture -x shots/window.png || echo "screencapture failed"
+          kill %1 || true
+          sleep 1
+          cat window.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-shots
+          path: |
+            shots/
+            serve.log
+            window.log
+          if-no-files-found: ignore
+
+      - name: Tests passed
+        if: steps.test.outcome != 'success'
+        run: exit 1

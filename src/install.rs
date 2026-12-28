@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const REPO: &str = "nkcbuilds/kept";
+#[cfg(windows)]
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kept";
 
 pub fn install_dir() -> PathBuf {
@@ -51,8 +52,13 @@ fn is_cargo_output(dir: &Path) -> bool {
 
 /// The version of Kept installed for this account, from its entry in Settings › Apps.
 pub fn installed_version() -> Option<String> {
-    let key = windows_registry::CURRENT_USER.open(UNINSTALL_KEY).ok()?;
-    key.get_string("DisplayVersion").ok().filter(|v| !v.is_empty())
+    #[cfg(windows)]
+    {
+        let key = windows_registry::CURRENT_USER.open(UNINSTALL_KEY).ok()?;
+        key.get_string("DisplayVersion").ok().filter(|v| !v.is_empty())
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// Copy `src` (a file or folder) to `dst`, replacing what's there.
@@ -216,7 +222,13 @@ fn shortcut(link: &Path, target: &Path) -> Result<(), String> {
     if let Some(p) = link.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    crate::winshell::shortcut(link, target, "Kept, your visual library").map_err(|e| format!("couldn't add Kept to the Start menu: {e}"))
+    #[cfg(windows)]
+    return crate::winshell::shortcut(link, target, "Kept, your visual library").map_err(|e| format!("couldn't add Kept to the Start menu: {e}"));
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok(())
+    }
 }
 
 /// Whether the installed Kept is running (Windows won't let a running exe be opened for writing).
@@ -225,6 +237,12 @@ pub fn installed_is_running() -> bool {
     exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err()
 }
 
+#[cfg(not(windows))]
+fn register_uninstall(_exe: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
 fn register_uninstall(exe: &Path) -> Result<(), String> {
     let key = windows_registry::CURRENT_USER.create(UNINSTALL_KEY).map_err(|e| e.to_string())?;
     let exe_s = exe.to_string_lossy().to_string();
@@ -249,6 +267,7 @@ fn register_uninstall(exe: &Path) -> Result<(), String> {
 /// (after this process exits). Libraries and settings stay.
 pub fn uninstall() -> Result<(), String> {
     let _ = std::fs::remove_file(start_menu_link());
+    #[cfg(windows)]
     let _ = windows_registry::CURRENT_USER.remove_tree(UNINSTALL_KEY);
     let _ = crate::tray::set_starts_with_windows(false);
     let dir = install_dir();

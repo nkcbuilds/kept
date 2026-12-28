@@ -131,13 +131,16 @@ fn main() {
                 }
             }
         }
+        #[cfg(windows)]
         None if install::is_setup_exe() => setup(),
+        #[cfg(windows)]
         None if !install::is_installed_copy() && !install::is_dev_build() => adopt(),
         _ => ui::run(),
     }
 }
 
 /// Kept-Setup.exe: install Kept for this account and open it, or say what went wrong.
+#[cfg(windows)]
 fn setup() {
     let version = env!("CARGO_PKG_VERSION");
     let was_running = install::installed_is_running();
@@ -159,6 +162,7 @@ fn setup() {
 /// Kept opened from anywhere but its install folder (an unzipped download, a copy on the
 /// desktop) installs itself and opens the installed copy, as Kept-Setup.exe does. A newer or
 /// already running installed Kept is opened instead of being replaced.
+#[cfg(windows)]
 fn adopt() {
     let installed = install::install_dir().join("kept.exe");
     let theirs = install::installed_version().filter(|_| installed.is_file());
