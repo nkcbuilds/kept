@@ -12,7 +12,7 @@
   <a href="https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe"><img src="docs/download.svg" alt="Download Kept for Windows" height="52"></a>
 </p>
 
-<p align="center"><sub>Free · Windows 10 and 11 · No account · Your files stay on your PC</sub></p>
+<p align="center"><sub>Free · Windows 10 and 11 · <a href="#on-a-mac">Mac (Apple silicon)</a> · No account · Your files stay on your computer</sub></p>
 
 <br>
 
@@ -82,6 +82,18 @@ Kept is a native app drawn on the GPU, not a web page in a wrapper. It stays smo
 1. [Download **Kept-Setup.exe**](https://github.com/nkcbuilds/kept/releases/latest/download/Kept-Setup.exe) and open it. Kept installs and opens in a few seconds, with no admin rights and nothing to click through. Uninstall it any time from Windows Settings → Apps.
 2. If Windows says it protected your PC, click **More info**, then **Run anyway**. Kept isn't code-signed yet, so Windows doesn't recognise it.
 3. Add the [browser extension](docs/extension.md) for Edge, Firefox, Opera, Chrome or Brave.
+
+### On a Mac
+
+Kept also runs on Macs with Apple silicon (M1 or later, macOS 12 or newer).
+
+1. Download **Kept-*version*-macos-arm64.zip** from the [latest release](https://github.com/nkcbuilds/kept/releases/latest), open it, and drag **Kept** into Applications.
+2. The first time, macOS says it can't check Kept for malicious software, because Kept isn't notarized by Apple yet. Click **Done**, then open **System Settings › Privacy & Security**, scroll down and click **Open Anyway** next to Kept.
+3. Add the [browser extension](docs/extension.md). Settings › Extension in Kept shows the folder to load. In the browser's folder picker, press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>G</kbd> and paste the path.
+
+Shortcuts use <kbd>⌘</kbd> where Windows uses <kbd>Ctrl</kbd>; the capture shortcuts are <kbd>⌃</kbd><kbd>⌥</kbd><kbd>A</kbd>, <kbd>S</kbd> and <kbd>V</kbd>. The first screen capture asks for Screen Recording permission. Keys go in the Keychain, the text in pictures is read by macOS's own Vision, and Quick Look supplies previews for fonts, Office, Keynote and other documents.
+
+The Mac version is new, and it was built without a Mac on hand: every change is built, tested and screenshotted on GitHub's Apple silicon machines, but nobody has used it day to day yet. If something doesn't work on your Mac, please [open an issue](https://github.com/nkcbuilds/kept/issues) or send a pull request.
 
 <details>
 <summary><b>Keyboard shortcuts</b></summary>

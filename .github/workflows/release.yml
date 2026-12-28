@@ -4,6 +4,7 @@
 # (one for Edge and Opera, one for Firefox). The tag's message becomes the notes.
 # When extension/ changed since the last tag, the extension also goes to the Chrome Web Store
 # (once its secrets are set; see store/README.md).
+# A second job then builds Kept.app on Apple silicon and adds Kept-<version>-macos-arm64.zip.
 name: Release
 
 on:
@@ -69,3 +70,29 @@ jobs:
           }
           $zip = (Get-ChildItem dist/Kept-extension-*.zip | Where-Object Name -notlike '*-firefox.zip' | Select-Object -First 1).FullName
           ./store/publish.ps1 -Zip $zip
+
+  # Kept.app for Apple silicon, added to the release the Windows job made. A failure here leaves
+  # the Windows release as it is.
+  macos:
+    needs: windows
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build and pack Kept.app
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          cargo build --release
+          mkdir -p dist
+          sh .github/macos/bundle.sh target/release/kept "$v" dist
+          ditto -c -k --keepParent dist/Kept.app "dist/Kept-$v-macos-arm64.zip"
+
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" dist/Kept-*-macos-arm64.zip

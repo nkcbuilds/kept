@@ -245,8 +245,9 @@ mod tests {
         let scaled = font.as_scaled(64.0);
         let mut x = 30.0;
         for c in "Kept reads this".chars() {
-            let g = scaled.scaled_glyph(c).with_position(ab_glyph::point(x, 100.0));
-            x += scaled.h_advance(scaled.glyph_id(c));
+            let id = font.glyph_id(c);
+            let g = id.with_scale_and_position(64.0, ab_glyph::point(x, 100.0));
+            x += scaled.h_advance(id);
             if let Some(o) = font.outline_glyph(g) {
                 let b = o.px_bounds();
                 o.draw(|gx, gy, cov| {

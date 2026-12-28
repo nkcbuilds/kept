@@ -30,6 +30,25 @@ $env:KEPT_LIBRARY = "C:\path\to\a\library"
 kept.exe --snap out.png --scene masonry --settle --size 1380x860
 ```
 
+### On a Mac
+
+On a Mac with Apple silicon you need the same Rust toolchain and Xcode's command line tools
+(`xcode-select --install`), whose `swiftc` builds `macos/kept-helper.swift`. That small helper
+reaches the macOS frameworks Kept uses: ImageIO for HEIC, AVIF and RAW, Quick Look thumbnails,
+PDFKit, Vision for the text in pictures, and the pasteboard. Without `swiftc`, Kept builds
+without those.
+
+```sh
+cargo build --release
+sh .github/macos/bundle.sh target/release/kept 0.0.0 dist   # dist/Kept.app, ad-hoc signed
+```
+
+`src/os.rs` holds what differs in words and places between the two (⌘ or Ctrl, Finder or
+Explorer, where settings live), and `src/macos.rs` what Windows does through `win*.rs`. The
+[macOS workflow](../.github/workflows/macos.yml) builds every push to the `macos` branch on
+GitHub's Apple silicon runners, runs the tests (including ones against the real frameworks),
+tries the plugins, and uploads Kept.app and screenshots of every scene and of the real window.
+
 ## Command line
 
 | Command | |
@@ -73,8 +92,10 @@ MCP resources (`kept://context`, `kept://stats`, `kept://folders`, `kept://tags`
 
 ## Plugins
 
-Kept looks for plugins in `plugins\` beside `kept.exe` and in `%APPDATA%\Kept\plugins`. A plugin
-is a folder with a `plugin.json` and a script:
+Kept looks for plugins in `plugins\` beside `kept.exe` (`Kept.app/Contents/Resources/plugins`
+on a Mac) and in `plugins` in Kept's settings folder (`%APPDATA%\Kept`, or
+`~/Library/Application Support/Kept` on a Mac). A plugin is a folder with a `plugin.json` and a
+script:
 
 ```json
 {
@@ -92,6 +113,14 @@ arrive as a JSON array on stdin, in the same shape the API returns. The environm
 `KEPT_API`, `KEPT_LIBRARY`, `KEPT_ITEMS` (ids) and `KEPT_FILES` (paths, one per line). With
 `"toast": true` the last line the plugin prints shows in the window. `"for": "library"` makes a
 plugin that needs no selection. See the three in [`plugins/`](../plugins).
+
+On a Mac, a `"mac"` entry takes the place of `run` and `args`; the built-in plugins use
+JavaScript for Automation, which every Mac has, and a plugin with only a PowerShell version
+isn't listed there:
+
+```json
+"mac": { "run": "osascript", "args": ["-l", "JavaScript", "main.js"] }
+```
 
 ## HTTP API
 
@@ -123,7 +152,7 @@ accepts local tools and browser extensions, never ordinary web pages.
 | Variable | |
 | --- | --- |
 | `KEPT_LIBRARY` | library folder to open (overrides the saved choice) |
-| `KEPT_CONFIG_DIR` | where `settings.json` lives (default `%APPDATA%\Kept`) |
+| `KEPT_CONFIG_DIR` | where `settings.json` lives (default `%APPDATA%\Kept`, or `~/Library/Application Support/Kept` on a Mac) |
 | `KEPT_TIMING` | log query, layout and save timings, and how long each imported file took to preview and hash, to stderr |
 | `KEPT_MEDIA_WORKERS` | how many files are previewed at once (default: CPU threads − 2, between 2 and 6) |
 | `KEPT_DEBUG` | log global shortcut registration and captures |
@@ -157,7 +186,9 @@ git push origin v0.3.1
 
 The workflow tests, packages and publishes `Kept-Setup.exe` (what people download),
 `Kept-<version>-windows-x64.zip` (what the in-app updater downloads) and
-`Kept-extension-<version>.zip` (for the browser stores).
+`Kept-extension-<version>.zip` (for the browser stores). A second job builds Kept.app on Apple
+silicon and adds `Kept-<version>-macos-arm64.zip`, which the Mac's updater downloads: its
+Kept.app takes the place of the running one.
 
 `Kept-Setup.exe` is kept.exe under another name. kept.exe carries the extension and plugins
 inside it, and when it is opened as `Kept-Setup.exe` it installs itself into
