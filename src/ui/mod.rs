@@ -1365,7 +1365,13 @@ pub fn run() {
             });
         });
         crate::install::cleanup_after_update();
-        crate::tray::start(handle.clone());
+        // A Mac can only make its menu bar item once the app is running (NSApplication is up).
+        if crate::os::MAC {
+            let h = handle.clone();
+            handle.update(move |_: &mut State, _| crate::tray::start(h));
+        } else {
+            crate::tray::start(handle.clone());
+        }
         let h = handle.clone();
         // Global shortcuts and the daily update check, once the app is up.
         handle.update(move |s: &mut State, _| {

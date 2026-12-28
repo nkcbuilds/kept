@@ -80,6 +80,10 @@ jobs:
           kill %1 || true
           sleep 1
           cat window.log
+          # A crash leaves a report with every thread's stack.
+          mkdir -p shots/crash
+          cp ~/Library/Logs/DiagnosticReports/kept*.ips shots/crash/ 2>/dev/null || true
+          ls shots/crash
 
       - uses: actions/upload-artifact@v4
         if: always()

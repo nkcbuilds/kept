@@ -555,7 +555,7 @@ fn start_after_exit(exe: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{is_cargo_output, newer};
-    use std::path::Path;
+    use std::path::PathBuf;
 
     #[test]
     fn firefox_gets_its_own_manifest() {
@@ -575,11 +575,13 @@ mod tests {
 
     #[test]
     fn cargo_builds() {
-        assert!(is_cargo_output(Path::new(r"S:\kept\target\release")));
-        assert!(is_cargo_output(Path::new(r"C:\Temp\kept-target\debug")));
-        assert!(!is_cargo_output(Path::new(r"C:\Users\me\AppData\Local\Programs\Kept")));
-        assert!(!is_cargo_output(Path::new(r"C:\Users\me\Downloads\Kept")));
-        assert!(!is_cargo_output(Path::new(r"C:\Users\me\release")));
+        // Windows paths, with the separators of the platform the test runs on.
+        let p = |s: &str| PathBuf::from(if cfg!(windows) { s.to_string() } else { s.replace('\\', "/") });
+        assert!(is_cargo_output(&p(r"S:\kept\target\release")));
+        assert!(is_cargo_output(&p(r"C:\Temp\kept-target\debug")));
+        assert!(!is_cargo_output(&p(r"C:\Users\me\AppData\Local\Programs\Kept")));
+        assert!(!is_cargo_output(&p(r"C:\Users\me\Downloads\Kept")));
+        assert!(!is_cargo_output(&p(r"C:\Users\me\release")));
     }
 
     #[test]
